@@ -5,6 +5,8 @@ import { deepCopy, groupProxiesByCountry } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers as buildSelectorMemberList, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
 import { normalizeGroupName } from './helpers/groupNameUtils.js';
+import { DEFAULT_UI_DOWNLOAD_URL } from '../config/ruleUrls.js';
+import { InvalidConfigError } from '../services/errors.js';
 
 const RULE_SET_HTTP_CLIENT_TAG = 'rule-set-download';
 const ANYTLS_OPTION_KEYS = {
@@ -12,6 +14,64 @@ const ANYTLS_OPTION_KEYS = {
     'idle-session-timeout': 'idle_session_timeout',
     'min-idle-session': 'min_idle_session'
 };
+
+// sing-box V2Ray transports and the fields each accepts; sing-box rejects
+// unknown types and fields, so one stray value would fail the whole config.
+const SINGBOX_TRANSPORT_FIELDS = {
+    http: ['host', 'path', 'method', 'headers', 'idle_timeout', 'ping_timeout'],
+    ws: ['path', 'headers', 'max_early_data', 'early_data_header_name'],
+    quic: [],
+    grpc: ['service_name', 'idle_timeout', 'ping_timeout', 'permit_without_stream'],
+    httpupgrade: ['host', 'path', 'headers']
+};
+const SINGBOX_TRANSPORT_ALIASES = { h2: 'http' };
+
+// Returns null when sing-box has no equivalent (xhttp, kcp, ...): dropping
+// that node keeps the rest of the config loadable.
+function toSingboxTransport(transport) {
+    if (!transport?.type) return undefined;
+    const type = Object.hasOwn(SINGBOX_TRANSPORT_ALIASES, transport.type) ? SINGBOX_TRANSPORT_ALIASES[transport.type] : transport.type;
+    if (!Object.hasOwn(SINGBOX_TRANSPORT_FIELDS, type)) return null;
+    const fields = SINGBOX_TRANSPORT_FIELDS[type];
+    // sing-box can express a single HTTP path.
+    if (type === 'http' && Array.isArray(transport.path) && transport.path.length > 1) return null;
+    const result = { type };
+    fields.forEach((key) => {
+        if (transport[key] !== undefined) result[key] = transport[key];
+    });
+    if (type === 'http' && Array.isArray(result.path)) {
+        [result.path] = result.path;
+    }
+    return result;
+}
+
+// sing-box bundles only these SIP003 plugins, keyed by the IR's Clash names.
+const SINGBOX_SS_PLUGINS = {
+    obfs: { name: 'obfs-local', keys: { mode: 'obfs', host: 'obfs-host', path: 'obfs-uri' } },
+    'v2ray-plugin': { name: 'v2ray-plugin', keys: {} }
+};
+
+// SIP003 reserves these as separators inside the options string.
+const escapeSip003 = (value) => String(value).replace(/[\\=;]/g, '\\$&');
+
+// sing-box reads plugin options as a SIP003 string ("obfs=http;obfs-host=a.com")
+// where a bare key is a flag, and fails the whole config on an object. Returns
+// null when sing-box lacks the plugin, so only that node is dropped.
+function toSingboxPlugin(plugin, opts) {
+    const spec = Object.hasOwn(SINGBOX_SS_PLUGINS, plugin) ? SINGBOX_SS_PLUGINS[plugin] : null;
+    if (!spec) return null;
+    const pluginOpts = Object.entries(opts ?? {}).flatMap(([key, value]) => {
+        const name = Object.hasOwn(spec.keys, key) ? spec.keys[key] : key;
+        const escapedName = escapeSip003(name);
+        if (value === true) return [escapedName];
+        // sing-box enables `tls` by mere presence, but reads `mux` as a
+        // count whose absence means 1, so false needs a different spelling.
+        if (value === false) return name === 'mux' ? ['mux=0'] : [];
+        if (value == null || typeof value === 'object') return [];
+        return [`${escapedName}=${escapeSip003(value)}`];
+    }).join(';');
+    return { plugin: spec.name, ...(pluginOpts ? { plugin_opts: pluginOpts } : {}) };
+}
 
 function isDirectDnsServer(server, outbounds = []) {
     if (!server?.tag || server.type === 'fakeip') return false;
@@ -35,6 +95,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.externalController = externalController;
         this.externalUiDownloadUrl = externalUiDownloadUrl;
         this.singboxVersion = singboxVersion;  // '1.11', '1.12' or '1.14'
+        this.droppedOutboundTags = new Set();
 
         if (this.config?.dns?.servers?.length > 0) {
             this.config.dns.servers[0].detour = this.t('outboundNames.Node Select');
@@ -50,6 +111,13 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     }
 
     convertProxy(proxy) {
+        // sing-box has no VLESS encryption option and the server rejects clients
+        // without it, so emitting the node would only add a dead outbound.
+        if (proxy.type === 'vless' && proxy.encryption) return null;
+        // AnyTLS arrived in sing-box 1.12; 1.11 rejects the unknown outbound
+        // type and with it the whole config.
+        if (proxy.type === 'anytls' && this.singboxVersion === '1.11') return null;
+
         // Create a shallow copy to avoid mutating the original
         const sanitized = { ...proxy };
 
@@ -77,6 +145,24 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // every group that selects this node — including DNS hijack and fakeip.
         delete sanitized.udp;
         delete sanitized.network;
+
+        if (sanitized.plugin) {
+            const plugin = toSingboxPlugin(sanitized.plugin, sanitized.plugin_opts);
+            if (!plugin) return null;
+            delete sanitized.plugin_opts;
+            Object.assign(sanitized, plugin);
+        }
+
+        const transport = toSingboxTransport(sanitized.transport);
+        if (transport === null) return null;
+        if (transport) sanitized.transport = transport;
+        else delete sanitized.transport;
+
+        // This Mihomo-only Reality option is not part of the sing-box TLS schema.
+        if (sanitized.tls?.reality?.support_x25519mlkem768 !== undefined) {
+            sanitized.tls = { ...sanitized.tls, reality: { ...sanitized.tls.reality } };
+            delete sanitized.tls.reality.support_x25519mlkem768;
+        }
 
         // Remove 'alpn' from root level - it should only exist inside 'tls' object for sing-box
         // For protocols like vless/vmess, alpn belongs inside the tls configuration
@@ -124,6 +210,20 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
 
         return sanitized;
+    }
+
+    addCustomItems(customItems) {
+        for (const item of customItems) {
+            if (!item?.tag) continue;
+            const converted = this.convertProxy(item);
+            if (converted) {
+                this.addProxyToConfig(converted);
+            } else {
+                this.droppedOutboundTags.add(item.tag);
+            }
+        }
+        // Prune broken proxy detour chains after dedup so selector and custom-rule group creation sees the true proxy set.
+        this.pruneDroppedOutboundReferences({ validateExternal: false });
     }
 
     addProxyToConfig(proxy) {
@@ -382,6 +482,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
             if (existingIndex < 0 && outbound.outbounds?.length > 0) {
                 this.config.outbounds.push(outbound);
+            } else if (existingIndex < 0 && userGroup.proxies?.length > 0) {
+                this.droppedOutboundTags.add(userGroup.name);
             }
         });
     }
@@ -437,6 +539,81 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 if (outbound?.type !== 'selector' && outbound?.type !== 'urltest') return true;
                 return outbound.outbounds?.length > 0;
             });
+    }
+
+    pruneDroppedOutboundReferences({ validateExternal = true } = {}) {
+        if (this.droppedOutboundTags.size === 0) return;
+
+        const outbounds = this.config.outbounds || [];
+        const tagCounts = new Map();
+        outbounds.forEach((outbound) => {
+            if (outbound?.tag) {
+                tagCounts.set(outbound.tag, (tagCounts.get(outbound.tag) || 0) + 1);
+            }
+        });
+
+        const dropped = new Set([...this.droppedOutboundTags].filter(tag => !tagCounts.has(tag)));
+        const dropTag = (tag) => {
+            if (!tag) return;
+            const next = (tagCounts.get(tag) || 1) - 1;
+            if (next <= 0) {
+                tagCounts.delete(tag);
+                dropped.add(tag);
+            } else {
+                tagCounts.set(tag, next);
+            }
+        };
+
+        let remaining = outbounds;
+        let changed = dropped.size > 0;
+        while (changed) {
+            changed = false;
+            remaining = remaining.filter((outbound) => {
+                if (outbound?.detour && dropped.has(outbound.detour)) {
+                    changed = true;
+                    dropTag(outbound.tag);
+                    return false;
+                }
+                if (Array.isArray(outbound?.outbounds)) {
+                    const filtered = outbound.outbounds.filter(tag => !dropped.has(tag));
+                    if (filtered.length !== outbound.outbounds.length) {
+                        outbound.outbounds = filtered;
+                        changed = true;
+                    }
+                    if ((outbound.type === 'selector' || outbound.type === 'urltest') && outbound.outbounds.length === 0) {
+                        changed = true;
+                        dropTag(outbound.tag);
+                        return false;
+                    }
+                }
+                return true;
+            });
+        }
+        this.config.outbounds = remaining;
+        dropped.forEach(tag => this.droppedOutboundTags.add(tag));
+
+        if (Array.isArray(this.config.route?.rules) && dropped.size > 0) {
+            this.config.route.rules = this.config.route.rules.filter(rule => !rule?.outbound || !dropped.has(rule.outbound));
+        }
+
+        if (!validateExternal) return;
+
+        for (const server of this.config.dns?.servers || []) {
+            if (server?.detour && dropped.has(server.detour)) {
+                throw new InvalidConfigError(`DNS server "${server.tag || 'unnamed'}" detours through filtered outbound "${server.detour}"`);
+            }
+        }
+
+        for (const client of this.config.http_clients || []) {
+            if (client?.detour && dropped.has(client.detour)) {
+                throw new InvalidConfigError(`HTTP client "${client.tag || 'unnamed'}" detours through filtered outbound "${client.detour}"`);
+            }
+        }
+
+        const uiDetour = this.config.experimental?.clash_api?.external_ui_download_detour;
+        if (uiDetour && dropped.has(uiDetour)) {
+            throw new InvalidConfigError(`Clash API UI download detours through filtered outbound "${uiDetour}"`);
+        }
     }
 
     buildRouteTarget(rule) {
@@ -602,7 +779,6 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // 如果启用 Clash UI 或传入了自定义参数，添加/覆盖 Clash API 配置
         if (this.enableClashUI || this.externalController || this.externalUiDownloadUrl) {
             const defaultExternalController = "0.0.0.0:9090";
-            const defaultExternalUiDownloadUrl = "https://gh-proxy.com/https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip";
             const defaultExternalUi = "./ui";
             const defaultSecret = "";
             const defaultDownloadDetour = "DIRECT";
@@ -612,7 +788,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             const existingClashApi = this.config.experimental.clash_api || {};
 
             const externalController = this.externalController || existingClashApi.external_controller || defaultExternalController;
-            const externalUiDownloadUrl = this.externalUiDownloadUrl || existingClashApi.external_ui_download_url || defaultExternalUiDownloadUrl;
+            const externalUiDownloadUrl = this.externalUiDownloadUrl || existingClashApi.external_ui_download_url || DEFAULT_UI_DOWNLOAD_URL;
             const externalUi = existingClashApi.external_ui || defaultExternalUi;
             const secret = existingClashApi.secret ?? defaultSecret;
             const externalUiDownloadDetour = existingClashApi.external_ui_download_detour || defaultDownloadDetour;
@@ -628,6 +804,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 default_mode: clashMode
             };
         }
+        this.pruneDroppedOutboundReferences();
         return this.config;
     }
 }

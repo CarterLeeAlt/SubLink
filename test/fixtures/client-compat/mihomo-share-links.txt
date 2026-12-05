@@ -1,0 +1,16 @@
+ss://YWVzLTEyOC1nY206cHc=@1.2.3.4:8388?plugin=simple-obfs%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.invalid#HK-SS-obfs
+ss://YWVzLTEyOC1nY206cHc=@1.2.3.4:8389?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bhost%3Dexample.invalid%3Bpath%3D%2Fws#HK-SS-v2ray
+vmess://eyJ2IjoiMiIsInBzIjoiSlAtVk1lc3MiLCJhZGQiOiIxLjIuMy40IiwicG9ydCI6IjQ0MyIsImlkIjoiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1IiwiYWlkIjoiMCIsIm5ldCI6IndzIiwiaG9zdCI6ImV4YW1wbGUuaW52YWxpZCIsInBhdGgiOiIvdm1lc3MiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJleGFtcGxlLmludmFsaWQiLCJmcCI6ImZpcmVmb3giLCJhbHBuIjoiaDIsaHR0cC8xLjEifQ==
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=reality&sni=example.invalid&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=6b&support-x25519mlkem768=true&fp=chrome&flow=xtls-rprx-vision#US-Reality-MLKEM
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?encryption=mlkem768x25519plus.native.0rtt.7THvQx2Bmm9OEh4JDx_p4Mz30JVnOKwNAnTtbqAynHA&security=reality&sni=example.invalid&pbk=jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0&sid=6b#US-VLESS-encryption
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.invalid&type=xhttp&path=%2Fxhttp&host=example.invalid&mode=packet-up#US-VLESS-XHTTP
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.invalid&type=splithttp&path=%2Fsplit&host=example.invalid&extra=%7B%22noGRPCHeader%22%3Atrue%2C%22xPaddingBytes%22%3A%22100-200%22%2C%22scMaxEachPostBytes%22%3A%221000000%22%2C%22scMinPostsIntervalMs%22%3A%2230%22%2C%22headers%22%3A%7B%22X-Fixture%22%3A%22sublink%22%7D%7D#US-VLESS-SplitHTTP
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.invalid&type=http&path=%2Fhttp&host=example.invalid%2Cother.example.invalid&method=GET#US-VLESS-HTTP
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.invalid&type=h2&path=%2Fh2&host=example.invalid#US-VLESS-H2
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.invalid&type=ws&path=%2Fws&host=example.invalid#US-VLESS-WS
+vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=example.invalid&type=grpc&serviceName=fixture#US-VLESS-gRPC
+trojan://synthetic@1.2.3.4:443?sni=example.invalid&type=ws&path=%2Ftrojan&host=example.invalid&fp=firefox#TW-Trojan-WS
+trojan://synthetic@1.2.3.4:443?sni=example.invalid&type=grpc&serviceName=fixture&fp=chrome#TW-Trojan-gRPC
+hysteria2://synthetic@1.2.3.4:443?sni=example.invalid&mport=20000-30000&obfs=salamander&obfs-password=synthetic#SG-Hysteria2
+tuic://11111111-2222-3333-4444-555555555555:synthetic@1.2.3.4:443?sni=example.invalid&congestion_control=bbr&alpn=h3#KR-TUIC
+anytls://synthetic@1.2.3.4:443?sni=example.invalid&idle-session-timeout=30#SG-AnyTLS

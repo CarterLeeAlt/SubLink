@@ -1,7 +1,6 @@
 services:
   worker:
-    image: ${SUBLINK_WORKER_IMAGE:-ghcr.io/7sageer/sublink-worker:latest}
-    pull_policy: always
+    build: .
     ports:
       - "8787:8787"
     environment:

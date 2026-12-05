@@ -21,26 +21,58 @@ const protocolParsers = {
     anytls: parseAnytls
 };
 
+const identityFields = {
+    ss: ['method'],
+    vmess: ['uuid'],
+    vless: ['uuid'],
+    hysteria2: ['password'],
+    hy2: ['password'],
+    trojan: ['password'],
+    tuic: ['uuid', 'password'],
+    anytls: ['password'],
+};
+
 export class ProxyParser {
-    static async parse(url, userAgent, options = {}) {
+    static async parse(url, userAgent, { strict = false } = {}) {
         if (!url || typeof url !== 'string') {
             return undefined;
         }
         const trimmed = url.trim();
-        const type = trimmed.split('://')[0].toLowerCase();
-        if (type === 'hysteria') throw new InvalidConfigError('Hysteria 1 URI conversion is not supported; supply native Mihomo YAML instead of converting it to Hysteria 2');
-        const parser = protocolParsers[type];
-        if (!parser) {
+        const separator = trimmed.indexOf('://');
+        if (separator < 0) return undefined;
+        const type = trimmed.slice(0, separator).toLowerCase();
+        if (type === 'hysteria') {
+            if (strict) {
+                throw new InvalidConfigError('Hysteria 1 URI conversion is not supported; supply native Mihomo YAML instead of converting it to Hysteria 2');
+            }
+            console.warn('Skipping unsupported Hysteria 1 link');
             return undefined;
         }
-        const result = await parser(trimmed, userAgent);
-        if (options.target === 'mihomo' && result?.type === 'hysteria2' && (result.recv_window_conn !== undefined || result.fast_open !== undefined)) {
-            throw new InvalidConfigError('Hysteria2 recv_window_conn/fast-open URI options are not supported by the pinned Mihomo contract; use native current-format options');
+        if (!Object.hasOwn(protocolParsers, type)) return undefined;
+
+        const link = `${type}${trimmed.slice(separator)}`;
+        const parser = protocolParsers[type];
+        if (parser === fetchSubscription) return await parser(link, userAgent);
+
+        try {
+            const proxy = await parser(link, userAgent);
+            if (!proxy?.server || !Number.isInteger(proxy.server_port) || proxy.server_port < 1 || proxy.server_port > 65535) {
+                throw new InvalidConfigError(`Invalid ${type} server or port`);
+            }
+            const fields = identityFields[type] ?? [];
+            if (fields.some(field => typeof proxy[field] !== 'string' || !proxy[field]) ||
+                (type === 'ss' && proxy.method !== 'none' && !proxy.password)) {
+                throw new InvalidConfigError(`Missing or invalid ${type} credentials`);
+            }
+            return proxy;
+        } catch (error) {
+            if (strict) {
+                if (error instanceof InvalidConfigError) throw error;
+                throw new InvalidConfigError(`Invalid ${type} link`);
+            }
+            // One malformed link must not fail the whole request; do not log credentials.
+            console.warn(`Skipping malformed ${type} link`);
+            return undefined;
         }
-        const transports = type === 'vless' ? ['tcp', 'ws', 'grpc', 'http', 'h2', 'xhttp'] : ['tcp', 'ws', 'grpc', 'http', 'h2'];
-        if (options.target === 'mihomo' && result?.transport?.type && !transports.includes(result.transport.type)) {
-            throw new InvalidConfigError(`Unsupported URI transport: ${result.transport.type}; use native Mihomo YAML`);
-        }
-        return result;
     }
 }

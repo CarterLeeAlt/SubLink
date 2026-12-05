@@ -1,3 +1,5 @@
+import { InvalidConfigError } from './services/errors.js';
+
 const PATH_LENGTH = 7;
 const FNV_32_OFFSET_BASIS = 0x811c9dc5;
 const FNV_32_PRIME = 0x01000193;
@@ -259,26 +261,32 @@ export function parseServerInfo(serverInfo) {
 	let host, port;
 	if (serverInfo.startsWith('[')) {
 		const closeBracketIndex = serverInfo.indexOf(']');
+		if (closeBracketIndex < 0 || serverInfo[closeBracketIndex + 1] !== ':') {
+			return { host: null, port: null };
+		}
 		host = serverInfo.slice(1, closeBracketIndex);
 		port = serverInfo.slice(closeBracketIndex + 2); // +2 to skip ']:'
 	} else {
 		const lastColonIndex = serverInfo.lastIndexOf(':');
+		if (lastColonIndex < 0) return { host: null, port: null };
 		host = serverInfo.slice(0, lastColonIndex);
 		port = serverInfo.slice(lastColonIndex + 1);
 	}
-	return { host, port: parseInt(port) };
+	return { host, port: /^\d+$/.test(port) ? Number(port) : null };
 }
 
 export function parseUrlParams(url) {
 	const [, rest] = url.split('://');
-	const [addressPart, ...remainingParts] = rest.split('?');
-	const paramsPart = remainingParts.join('?');
-
-	const [paramsOnly, ...fragmentParts] = paramsPart.split('#');
+	const hashIndex = rest.indexOf('#');
+	const beforeFragment = hashIndex >= 0 ? rest.slice(0, hashIndex) : rest;
+	const rawFragment = hashIndex >= 0 ? rest.slice(hashIndex + 1) : '';
+	const [rawAddressPart, ...remainingParts] = beforeFragment.split('?');
+	const addressPart = rawAddressPart.endsWith('/') ? rawAddressPart.slice(0, -1) : rawAddressPart;
+	const paramsOnly = remainingParts.join('?');
 	const searchParams = new URLSearchParams(paramsOnly);
 	const params = Object.fromEntries(searchParams.entries());
 
-	let name = fragmentParts.length > 0 ? fragmentParts.join('#') : '';
+	let name = rawFragment;
 	try {
 		name = decodeURIComponent(name);
 	} catch (error) { };
@@ -292,46 +300,78 @@ export function createTlsConfig(params) {
 		tls = {
 			enabled: true,
 			server_name: params.sni || params.host,
-			insecure: parseBool(params.allowInsecure ?? params.insecure ?? params.allow_insecure ?? params['skip-cert-verify'], false),
-			...(parseArray(params.alpn) ? { alpn: parseArray(params.alpn) } : {}),
-			...(params.fp ? { utls: { enabled: true, fingerprint: params.fp } } : {}),
-			// utls: {
-			//   enabled: true,
-			//   fingerprint: "chrome"
-			// },
+			insecure: parseInsecureParam(params),
+			...(params.alpn ? { alpn: parseArray(params.alpn) } : {}),
+			...(params.fp ? { utls: createUtlsConfig(params.fp) } : {}),
 		};
 		if (params.security === 'reality') {
+			const supportX25519Mlkem768 = parseBool(params['support-x25519mlkem768']);
 			tls.reality = {
 				enabled: true,
 				public_key: params.pbk,
 				short_id: params.sid,
+				...(supportX25519Mlkem768 !== undefined ? { support_x25519mlkem768: supportX25519Mlkem768 } : {}),
 			};
 		}
 	}
 	return tls;
 }
 
+// Xray renamed `tcp` to `raw`, and links often omit `type` entirely; all of
+// them mean "no transport layer", not a transport with an empty type.
+const PLAIN_TCP_TYPES = new Set([undefined, '', 'tcp', 'raw']);
+
+// `splithttp` is the pre-rename spelling of `xhttp`.
+const TRANSPORT_ALIASES = { splithttp: 'xhttp' };
+
 export function createTransportConfig(params) {
-	if (params.type === 'xhttp') {
-		const extra = params.extra ? JSON.parse(params.extra) : {};
-		const names = { noGRPCHeader: 'no-grpc-header', xPaddingBytes: 'x-padding-bytes', scMaxEachPostBytes: 'sc-max-each-post-bytes', scMinPostsIntervalMs: 'sc-min-posts-interval-ms', headers: 'headers' };
-		const options = { path: params.path || '/', host: params.host, mode: params.mode || 'auto' };
-		for (const [key, value] of Object.entries(extra)) {
-			if (!names[key]) throw new Error(`Unsupported XHTTP extra field: ${key}; use native Mihomo YAML`);
-			options[names[key]] = value;
+	if (PLAIN_TCP_TYPES.has(params.type)) return undefined;
+	const type = Object.hasOwn(TRANSPORT_ALIASES, params.type) ? TRANSPORT_ALIASES[params.type] : params.type;
+	if (type === 'xhttp') {
+		let extra;
+		if (params.extra) {
+			extra = JSON.parse(params.extra);
+			if (!extra || typeof extra !== 'object' || Array.isArray(extra)) {
+				throw new InvalidConfigError('XHTTP extra must be a JSON object');
+			}
 		}
-		return { type: 'xhttp', options };
+		return {
+			type,
+			path: params.path || '/',
+			...(params.host ? { host: params.host } : {}),
+			mode: params.mode || 'auto',
+			...(extra ? { extra } : {}),
+		};
+	}
+	if (type === 'http') {
+		return {
+			type,
+			path: params.path ?? undefined,
+			...(params.host ? { host: parseArray(params.host) } : {}),
+			...(params.method ? { method: params.method } : {}),
+		};
+	}
+	if (type === 'h2') {
+		return { type, path: params.path ?? undefined, host: parseArray(params.host) };
 	}
 	return {
-		type: params.type,
+		type,
 		path: params.path ?? undefined,
-		...(params.host && { 'headers': { 'host': params.host } }),
-		...(params.type === 'grpc' && {
+		...(params.host && (type === 'httpupgrade' ? { host: params.host } : { headers: { host: params.host } })),
+		...(type === 'grpc' && {
 			service_name: params.serviceName ?? undefined,
 		}),
-		...(params.type === 'h2' && { host: parseArray(params.host) }),
-		...(params.type === 'http' && { method: params.method || 'GET', headers: params.host ? { Host: parseArray(params.host) } : undefined })
 	};
+}
+
+// An explicit false in the primary spelling must take precedence over aliases.
+export function parseInsecureParam(params = {}) {
+	return parseBool(params['skip-cert-verify'] ?? params.allowInsecure ?? params.insecure ?? params.allow_insecure, false);
+}
+
+// uTLS fingerprint from a share link's `fp`; undefined leaves the client default.
+export function createUtlsConfig(fingerprint) {
+	return fingerprint ? { enabled: true, fingerprint } : undefined;
 }
 
 // Parse boolean value from various formats

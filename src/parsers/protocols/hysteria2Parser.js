@@ -1,4 +1,4 @@
-import { parseServerInfo, parseUrlParams, createTlsConfig, parseMaybeNumber, parseArray, parseBool } from '../../utils.js';
+import { parseServerInfo, parseUrlParams, createTlsConfig, parseMaybeNumber, parseBool } from '../../utils.js';
 
 export function parseHysteria2(url) {
     const { addressPart, params, name } = parseUrlParams(url);
@@ -44,7 +44,6 @@ export function parseHysteria2(url) {
         down: params.down ?? (params.downmbps ? parseMaybeNumber(params.downmbps) : undefined),
         ports: params.mport || params.ports,
         hop_interval: hopInterval,
-        alpn: parseArray(params.alpn),
         fast_open: parseBool(params['fast-open'])
     };
 }

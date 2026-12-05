@@ -4,6 +4,7 @@ import { convertYamlProxyToObject } from '../convertYamlProxyToObject.js';
 import { convertSurgeProxyToObject } from '../convertSurgeProxyToObject.js';
 import { convertSurgeIniToJson } from '../../utils/surgeConfigParser.js';
 import { InvalidConfigError } from '../../services/errors.js';
+import { parsePluginString } from '../protocols/shadowsocksParser.js';
 
 const MIHOMO_TYPES = new Set(['ss', 'ssr', 'socks5', 'http', 'vmess', 'vless', 'snell', 'trojan', 'hysteria', 'hysteria2', 'wireguard', 'tuic', 'shadowquic', 'gost-relay', 'direct', 'dns', 'reject', 'rematch', 'ssh', 'mieru', 'anytls', 'sudoku', 'masque', 'trusttunnel', 'openvpn', 'tailscale', 'zerotier', 'easytier']);
 
@@ -16,6 +17,17 @@ const SINGBOX_NON_PROXY_TYPES = new Set(['direct', 'block', 'dns', 'selector', '
  * Sing-Box outbound types that represent proxy groups (should be converted to proxy-groups)
  */
 const SINGBOX_GROUP_TYPES = new Set(['selector', 'urltest']);
+
+// sing-box spells SS plugins the SIP003 way ("obfs-local", "obfs=http;..."),
+// while the IR and every builder expect Clash's name and plugin-opts map.
+function normalizeSingboxOutbound(outbound) {
+    if (outbound.type !== 'shadowsocks' || !outbound.plugin) return outbound;
+    if (typeof outbound.plugin !== 'string') return outbound;
+    if (outbound.plugin_opts !== undefined && typeof outbound.plugin_opts !== 'string') return outbound;
+    const parsed = parsePluginString(`${outbound.plugin};${outbound.plugin_opts ?? ''}`);
+    if (!parsed) return outbound;
+    return { ...outbound, plugin: parsed.plugin, plugin_opts: parsed.plugin_opts };
+}
 
 /**
  * Try to parse content as Sing-Box JSON format
@@ -30,7 +42,7 @@ export function parseSingboxJson(content) {
                 o && typeof o === 'object' &&
                 o.server && o.type &&
                 !SINGBOX_NON_PROXY_TYPES.has(o.type)
-            );
+            ).map(normalizeSingboxOutbound);
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
                 delete configOverrides.outbounds;
@@ -299,4 +311,3 @@ export function parseSubscriptionContent(content, options = {}) {
     // Fallback: split by lines (for URI lists)
     return trimmed.split('\n').filter(line => line.trim() !== '');
 }
-

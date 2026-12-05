@@ -1,14 +1,24 @@
-import { parseServerInfo, parseUrlParams, parseArray, parseBool } from '../../utils.js';
+import { parseServerInfo, parseUrlParams, parseArray, parseBool, parseInsecureParam } from '../../utils.js';
+import { InvalidConfigError } from '../../services/errors.js';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function parseTuic(url) {
     const { addressPart, params, name } = parseUrlParams(url);
     const [userinfo, serverInfo] = addressPart.split('@');
     const { host, port } = parseServerInfo(serverInfo);
+    const decodedUserinfo = decodeURIComponent(userinfo ?? '');
+    const colonIndex = decodedUserinfo.indexOf(':');
+    const uuid = colonIndex >= 0 ? decodedUserinfo.slice(0, colonIndex) : decodedUserinfo;
+    const password = colonIndex >= 0 ? decodedUserinfo.slice(colonIndex + 1) : undefined;
+    if (!UUID_PATTERN.test(uuid)) {
+        throw new InvalidConfigError('Invalid TUIC UUID');
+    }
     const tls = {
         enabled: true,
         server_name: params.sni,
         alpn: parseArray(params.alpn),
-        insecure: parseBool(params['skip-cert-verify'] ?? params.insecure ?? params.allowInsecure, true)
+        insecure: parseInsecureParam(params)
     };
 
     return {
@@ -16,8 +26,8 @@ export function parseTuic(url) {
         type: 'tuic',
         server: host,
         server_port: port,
-        uuid: decodeURIComponent(userinfo).split(':')[0],
-        password: decodeURIComponent(userinfo).split(':')[1],
+        uuid,
+        password,
         congestion_control: params.congestion_control,
         tls,
         flow: params.flow ?? undefined,

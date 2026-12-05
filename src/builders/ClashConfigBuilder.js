@@ -7,6 +7,7 @@ import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, u
 import { emitClashRules, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
 import { normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { InvalidConfigError } from '../services/errors.js';
+import { DEFAULT_UI_DOWNLOAD_URL } from '../config/ruleUrls.js';
 import mihomoContract from '../config/mihomo-contract.json' with { type: 'json' };
 
 function getClashUdpValue(proxy, defaultEnabled = true) {
@@ -16,6 +17,56 @@ function getClashUdpValue(proxy, defaultEnabled = true) {
     return defaultEnabled;
 }
 
+const COMMON_TRANSPORTS = ['tcp', 'ws', 'grpc', 'http', 'h2'];
+const TROJAN_TRANSPORTS = ['tcp', 'ws', 'grpc'];
+const VLESS_TRANSPORTS = [...COMMON_TRANSPORTS, 'xhttp'];
+
+function assertMihomoConvertible(proxy) {
+    if (proxy.type === 'hysteria2' && (proxy.recv_window_conn !== undefined || proxy.fast_open !== undefined)) {
+        throw new InvalidConfigError('Hysteria2 recv_window_conn/fast-open URI options are not supported by the pinned Mihomo contract; use native current-format options');
+    }
+
+    const transport = proxy.transport?.type;
+    const allowed = proxy.type === 'trojan' ? TROJAN_TRANSPORTS : proxy.type === 'vless' ? VLESS_TRANSPORTS : COMMON_TRANSPORTS;
+    if (transport && !allowed.includes(transport)) {
+        throw new InvalidConfigError(`Unsupported URI transport: ${transport}; use native Mihomo YAML`);
+    }
+}
+
+function toClashHttpOpts(transport) {
+    const { method = 'GET', path, headers, host } = transport;
+    const httpHeaders = { ...headers };
+    if (host?.length && !Object.keys(httpHeaders).some(key => key.toLowerCase() === 'host')) {
+        httpHeaders.Host = host;
+    }
+    return {
+        method,
+        path: Array.isArray(path) ? path : [path || '/'],
+        ...(Object.keys(httpHeaders).length ? { headers: httpHeaders } : {}),
+    };
+}
+
+const MIHOMO_XHTTP_EXTRA_FIELDS = {
+    noGRPCHeader: 'no-grpc-header',
+    xPaddingBytes: 'x-padding-bytes',
+    scMaxEachPostBytes: 'sc-max-each-post-bytes',
+    scMinPostsIntervalMs: 'sc-min-posts-interval-ms',
+    headers: 'headers',
+};
+
+function toClashXhttpOpts({ type, extra, ...options }) {
+    const opts = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+    if (extra !== undefined) {
+        for (const [key, value] of Object.entries(extra)) {
+            if (!Object.hasOwn(MIHOMO_XHTTP_EXTRA_FIELDS, key)) {
+                throw new InvalidConfigError(`Unsupported XHTTP extra field: ${key}; use native Mihomo YAML`);
+            }
+            opts[MIHOMO_XHTTP_EXTRA_FIELDS[key]] = value;
+        }
+    }
+    return opts;
+}
+
 export class ClashConfigBuilder extends BaseConfigBuilder {
     constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = true) {
         if (!baseConfig) {
@@ -23,6 +74,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         }
         super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
         this.selectedRules = selectedRules;
+        this.strictInput = true;
         this.subscriptionTarget = 'mihomo';
         this.customRules = customRules;
         this.countryGroupNames = [];
@@ -99,10 +151,21 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         return proxy.name;
     }
 
+    addCustomItems(customItems) {
+        const validItems = customItems.filter(item => item != null);
+        validItems.forEach((item) => {
+            // Run Mihomo contract validation even on untagged links so unsupported inputs cannot slip through silently.
+            const convertedProxy = this.convertProxy(item);
+            if (item.tag && convertedProxy) {
+                this.addProxyToConfig(convertedProxy);
+            }
+        });
+    }
+
     convertProxy(proxy) {
         if (proxy.type === 'mihomo-native') return deepCopy(proxy.node);
+        assertMihomoConvertible(proxy);
         const transport = proxy.transport;
-        if (proxy.type === 'trojan' && transport?.type && !['tcp', 'ws', 'grpc'].includes(transport.type)) throw new InvalidConfigError('Trojan transport must be tcp, ws or grpc for Mihomo v1.19.33');
         switch (proxy.type) {
             case 'shadowsocks':
                 return {
@@ -126,9 +189,9 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     alterId: proxy.alter_id ?? 0,
                     cipher: proxy.security,
                     tls: proxy.tls?.enabled || false,
+                    'client-fingerprint': proxy.tls?.utls?.fingerprint,
                     servername: proxy.tls?.server_name || '',
                     ...(proxy.alpn || proxy.tls?.alpn ? { alpn: proxy.alpn || proxy.tls.alpn } : {}),
-                    ...(proxy.tls?.utls?.fingerprint ? { 'client-fingerprint': proxy.tls.utls.fingerprint } : {}),
                     ...(proxy.packet_encoding ? { 'packet-encoding': proxy.packet_encoding } : {}),
                     tfo: proxy.tcp_fast_open,
                     'skip-cert-verify': !!proxy.tls?.insecure,
@@ -139,18 +202,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                             headers: proxy.transport.headers
                         }
                         : undefined,
-                    'http-opts': proxy.transport?.type === 'http'
-                        ? (() => {
-                            const opts = {
-                                method: proxy.transport.method || 'GET',
-                                path: Array.isArray(proxy.transport.path) ? proxy.transport.path : [proxy.transport.path || '/'],
-                            };
-                            if (proxy.transport.headers && Object.keys(proxy.transport.headers).length > 0) {
-                                opts.headers = proxy.transport.headers;
-                            }
-                            return opts;
-                        })()
-                        : undefined,
+                    'http-opts': transport?.type === 'http' ? toClashHttpOpts(transport) : undefined,
                     'grpc-opts': proxy.transport?.type === 'grpc'
                         ? {
                             'grpc-service-name': proxy.transport.service_name
@@ -176,9 +228,9 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     'client-fingerprint': proxy.tls?.utls?.fingerprint,
                     servername: proxy.tls?.server_name || '',
                     network: proxy.transport?.type || 'tcp',
-                    'http-opts': transport?.type === 'http' ? { method: transport.method || 'GET', path: Array.isArray(transport.path) ? transport.path : [transport.path || '/'], headers: transport.headers } : undefined,
+                    'http-opts': transport?.type === 'http' ? toClashHttpOpts(transport) : undefined,
                     'h2-opts': transport?.type === 'h2' ? { path: transport.path, host: transport.host } : undefined,
-                    'xhttp-opts': transport?.type === 'xhttp' ? transport.options : undefined,
+                    'xhttp-opts': transport?.type === 'xhttp' ? toClashXhttpOpts(transport) : undefined,
                     'ws-opts': proxy.transport?.type === 'ws' ? {
                         path: proxy.transport.path,
                         headers: proxy.transport.headers
@@ -186,6 +238,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     'reality-opts': proxy.tls?.reality?.enabled ? {
                         'public-key': proxy.tls.reality.public_key,
                         'short-id': proxy.tls.reality.short_id,
+                        'support-x25519mlkem768': proxy.tls.reality.support_x25519mlkem768,
                     } : undefined,
                     'grpc-opts': proxy.transport?.type === 'grpc' ? {
                         'grpc-service-name': proxy.transport.service_name,
@@ -233,6 +286,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     'reality-opts': proxy.tls?.reality?.enabled ? {
                         'public-key': proxy.tls.reality.public_key,
                         'short-id': proxy.tls.reality.short_id,
+                        'support-x25519mlkem768': proxy.tls.reality.support_x25519mlkem768,
                     } : undefined,
                     'grpc-opts': proxy.transport?.type === 'grpc' ? {
                         'grpc-service-name': proxy.transport.service_name,
@@ -680,13 +734,12 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             const defaultController = '0.0.0.0:9090';
             const defaultUiPath = './ui';
             const defaultUiName = 'zashboard';
-            const defaultUiUrl = 'https://gh-proxy.com/https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip';
             const defaultSecret = '';
 
             const controller = this.externalController || this.config['external-controller'] || defaultController;
             const uiPath = this.config['external-ui'] || defaultUiPath;
             const uiName = this.config['external-ui-name'] || defaultUiName;
-            const uiUrl = this.externalUiDownloadUrl || this.config['external-ui-url'] || defaultUiUrl;
+            const uiUrl = this.externalUiDownloadUrl || this.config['external-ui-url'] || DEFAULT_UI_DOWNLOAD_URL;
             const secret = this.config['secret'] ?? defaultSecret;
 
             this.config['external-controller'] = controller;

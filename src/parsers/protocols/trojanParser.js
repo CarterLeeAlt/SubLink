@@ -5,17 +5,16 @@ export function parseTrojan(url) {
     const [password, serverInfo] = addressPart.split('@');
     const { host, port } = parseServerInfo(serverInfo);
 
-    const parsedURL = parseServerInfo(addressPart);
     // Trojan requires TLS by protocol design
     if (!params.security) params.security = 'tls';
     const tls = createTlsConfig(params);
-    const transport = params.type !== 'tcp' ? createTransportConfig(params) : undefined;
+    const transport = createTransportConfig(params);
     return {
         type: 'trojan',
         tag: name,
         server: host,
         server_port: port,
-        password: decodeURIComponent(password) || parsedURL.username,
+        password: decodeURIComponent(password),
         tcp_fast_open: false,
         tls,
         transport,

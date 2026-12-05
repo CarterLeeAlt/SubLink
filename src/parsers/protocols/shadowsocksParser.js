@@ -8,33 +8,66 @@ function parseServer(serverPart) {
     return serverPart.split(':');
 }
 
+const OBFS_PLUGIN_ALIASES = new Set(['simple-obfs', 'obfs-local']);
+
+function splitSip003Parts(pluginStr) {
+    const parts = [];
+    let current = '';
+    for (let i = 0; i < pluginStr.length; i++) {
+        if (pluginStr[i] === '\\' && i + 1 < pluginStr.length) {
+            current += pluginStr[i] + pluginStr[i + 1];
+            i++;
+        } else if (pluginStr[i] === ';') {
+            parts.push(current);
+            current = '';
+        } else {
+            current += pluginStr[i];
+        }
+    }
+    parts.push(current);
+    return parts;
+}
+
+function splitSip003KeyValue(part) {
+    for (let i = 0; i < part.length; i++) {
+        if (part[i] === '\\' && i + 1 < part.length) {
+            i++;
+        } else if (part[i] === '=') {
+            return [part.slice(0, i), part.slice(i + 1)];
+        }
+    }
+    return [part, null];
+}
+
+const unescapeSip003 = (value) => value.replace(/\\([\\=;])/g, '$1');
+
 /**
  * Parse plugin string from URL query parameter
  * Format: "simple-obfs;obfs=http;obfs-host=example.com" or "v2ray-plugin;mode=websocket;host=example.com"
  * @param {string} pluginStr - The plugin parameter value (URL decoded)
  * @returns {{plugin: string, plugin_opts: object}|null} - Parsed plugin info or null
  */
-function parsePluginString(pluginStr) {
+export function parsePluginString(pluginStr) {
     if (!pluginStr) return null;
 
-    const parts = pluginStr.split(';');
-    const pluginName = parts[0];
+    const parts = splitSip003Parts(pluginStr);
+    const pluginName = unescapeSip003(parts[0]);
 
     if (!pluginName) return null;
 
     const opts = {};
     for (let i = 1; i < parts.length; i++) {
-        const eqIndex = parts[i].indexOf('=');
-        if (eqIndex === -1) {
+        const [rawKey, rawValue] = splitSip003KeyValue(parts[i]);
+        if (rawValue === null) {
             // Boolean flag without value (e.g., "tls")
-            const key = parts[i].trim();
+            const key = unescapeSip003(rawKey).trim();
             if (key) {
                 opts[key] = true;
             }
             continue;
         }
-        const key = parts[i].substring(0, eqIndex);
-        const value = parts[i].substring(eqIndex + 1);
+        const key = unescapeSip003(rawKey);
+        const value = unescapeSip003(rawValue);
         if (key) {
             // Map SIP003 parameter names to Clash plugin-opts format
             // simple-obfs parameters: obfs -> mode, obfs-host -> host
@@ -51,8 +84,9 @@ function parsePluginString(pluginStr) {
         }
     }
 
-    // Normalize plugin name: simple-obfs -> obfs (Clash uses 'obfs')
-    const normalizedPlugin = pluginName === 'simple-obfs' ? 'obfs' : pluginName;
+    // The IR uses Clash's plugin names; Mihomo silently ignores the SIP003
+    // spellings and would connect without obfuscation.
+    const normalizedPlugin = OBFS_PLUGIN_ALIASES.has(pluginName) ? 'obfs' : pluginName;
 
     return {
         plugin: normalizedPlugin,

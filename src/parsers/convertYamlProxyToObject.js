@@ -1,3 +1,28 @@
+import { parseBool, createUtlsConfig } from '../utils.js';
+
+function buildYamlTlsConfig(p) {
+    if (!p.tls) return { enabled: false };
+    const reality = p['reality-opts'];
+    const supportX25519Mlkem768 = parseBool(reality?.['support-x25519mlkem768']);
+    const utls = createUtlsConfig(p['client-fingerprint']);
+    return {
+        enabled: true,
+        server_name: p.servername || p.sni,
+        insecure: !!p['skip-cert-verify'],
+        ...(reality
+            ? {
+                reality: {
+                    enabled: true,
+                    public_key: reality['public-key'],
+                    short_id: reality['short-id'],
+                    ...(supportX25519Mlkem768 !== undefined ? { support_x25519mlkem768: supportX25519Mlkem768 } : {})
+                }
+            }
+            : {}),
+        ...(utls ? { utls } : {})
+    };
+}
+
 export function convertYamlProxyToObject(p) {
     if (!p || typeof p !== 'object' || !p.type) return null;
     const type = String(p.type).toLowerCase();
@@ -69,24 +94,7 @@ export function convertYamlProxyToObject(p) {
             };
         }
         case 'vless': {
-            const tlsEnabled = !!p.tls;
-            const reality = p['reality-opts'];
-            const tls = tlsEnabled
-                ? {
-                    enabled: true,
-                    server_name: p.servername || p.sni,
-                    insecure: !!p['skip-cert-verify'],
-                    ...(reality
-                        ? { reality: { enabled: true, public_key: reality['public-key'], short_id: reality['short-id'] } }
-                        : {})
-                }
-                : { enabled: false };
-            if (p['client-fingerprint']) {
-                tls.utls = {
-                    enabled: true,
-                    fingerprint: p['client-fingerprint']
-                };
-            }
+            const tls = buildYamlTlsConfig(p);
             const transport = (() => {
                 const net = p.network;
                 if (net === 'ws') {
@@ -105,6 +113,9 @@ export function convertYamlProxyToObject(p) {
                     const h2 = p['h2-opts'] || {};
                     return { type: 'h2', path: h2.path, host: h2.host };
                 }
+                if (net === 'xhttp') {
+                    return { ...p['xhttp-opts'], type: 'xhttp' };
+                }
                 return undefined;
             })();
             return {
@@ -118,30 +129,14 @@ export function convertYamlProxyToObject(p) {
                 transport,
                 network: transport?.type || 'tcp',
                 flow: p.flow ?? undefined,
+                ...(p.encryption && p.encryption !== 'none' ? { encryption: p.encryption } : {}),
                 udp: typeof p.udp !== 'undefined' ? !!p.udp : undefined,
                 packet_encoding: p['packet-encoding'],
                 alpn: toArray(p.alpn)
             };
         }
         case 'trojan': {
-            const tlsEnabled = !!p.tls;
-            const reality = p['reality-opts'];
-            const tls = tlsEnabled
-                ? {
-                    enabled: true,
-                    server_name: p.servername || p.sni,
-                    insecure: !!p['skip-cert-verify'],
-                    ...(reality
-                        ? { reality: { enabled: true, public_key: reality['public-key'], short_id: reality['short-id'] } }
-                        : {})
-                }
-                : { enabled: false };
-            if (p['client-fingerprint']) {
-                tls.utls = {
-                    enabled: true,
-                    fingerprint: p['client-fingerprint']
-                };
-            }
+            const tls = buildYamlTlsConfig(p);
             const transport = (() => {
                 const net = p.network;
                 if (net === 'ws') {

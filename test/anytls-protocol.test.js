@@ -167,3 +167,133 @@ describe('AnyTLS protocol support', () => {
         });
     });
 });
+
+// sing-box 1.11 has no AnyTLS outbound and would reject the whole config.
+it('drops AnyTLS nodes only for the sing-box 1.11 tier', async () => {
+    const input = [
+        'anytls://pw@1.2.3.4:443?sni=a.com#ANYTLS',
+        `ss://${btoa('aes-128-gcm:pw')}@1.2.3.4:8388#SS`
+    ].join('\n');
+    const tagsFor = async (version) => {
+        const builder = new SingboxConfigBuilder(input, [], [], null, 'en-US', 'test', false, false, undefined, undefined, version);
+        const config = await builder.build();
+        return config.outbounds.filter(o => o.server).map(o => o.tag);
+    };
+    expect(await tagsFor('1.11')).toEqual(['SS']);
+    expect(await tagsFor('1.12')).toEqual(['ANYTLS', 'SS']);
+});
+
+it('drops outbounds whose detour depends on an AnyTLS node filtered out for sing-box 1.11', async () => {
+    const input = JSON.stringify({
+        outbounds: [
+            { type: 'anytls', tag: 'TLS', server: '1.2.3.4', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'CHAINED', server: '1.2.3.5', server_port: 8388, method: 'aes-128-gcm', password: 'pw', detour: 'TLS' },
+            { type: 'shadowsocks', tag: 'DIRECT_SS', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+        ]
+    });
+    const config = await new SingboxConfigBuilder(input, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
+    expect(config.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['DIRECT_SS']);
+});
+
+it('keeps detour chains when a duplicate tag survives filtering and skips untagged proxies', async () => {
+    const input = JSON.stringify({
+        outbounds: [
+            { type: 'anytls', tag: 'SHARED', server: '1.2.3.4', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'SHARED', server: '1.2.3.5', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+            { type: 'shadowsocks', tag: 'CHAINED', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw', detour: 'SHARED' },
+        ]
+    });
+    const config = await new SingboxConfigBuilder(input, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
+    expect(config.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['SHARED', 'CHAINED']);
+
+    const untagged = await new SingboxConfigBuilder('vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=a.com', [], [], null, 'en-US', 'test', false, true, undefined, undefined, '1.14').build();
+    expect(untagged.outbounds.filter(o => o.server)).toEqual([]);
+    const nodeSelect = untagged.outbounds.find(o => o.type === 'selector');
+    expect(nodeSelect.outbounds).not.toContain('⚡ Auto Select');
+});
+
+it('rejects sing-box 1.11 configs whose DNS server detours through a filtered AnyTLS outbound', async () => {
+    const input = JSON.stringify({
+        dns: { servers: [{ tag: 'remote', address: 'https://1.1.1.1/dns-query', detour: 'TLS' }] },
+        outbounds: [
+            { type: 'anytls', tag: 'TLS', server: '1.2.3.4', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'SS', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+        ]
+    });
+    await expect(new SingboxConfigBuilder(input, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build()).rejects.toThrow(/detours through filtered outbound "TLS"/);
+});
+
+it('prunes indirect group detour chains and dangling route rules when AnyTLS is filtered in 1.11', async () => {
+    const input = JSON.stringify({
+        outbounds: [
+            { type: 'anytls', tag: 'TLS', server: '1.2.3.4', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'selector', tag: 'Group', outbounds: ['TLS'] },
+            { type: 'shadowsocks', tag: 'ViaGroup', server: '1.2.3.5', server_port: 8388, method: 'aes-128-gcm', password: 'pw', detour: 'Group' },
+            { type: 'shadowsocks', tag: 'DirectSS', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+        ],
+        route: {
+            rules: [{ domain_suffix: ['example.org'], outbound: 'ViaGroup' }]
+        }
+    });
+    const config = await new SingboxConfigBuilder(input, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
+    expect(config.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['DirectSS']);
+    expect(config.outbounds.some(o => o.tag === 'Group')).toBe(false);
+    expect(config.route.rules.some(r => r.outbound === 'ViaGroup')).toBe(false);
+});
+
+it('prunes detour chains when a duplicate tag is deduplicated away and rejects broken http_clients detours', async () => {
+    const dedupInput = JSON.stringify({
+        outbounds: [
+            { type: 'shadowsocks', tag: 'Keep', server: '1.2.3.4', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+            { type: 'anytls', tag: 'Shared', server: '1.2.3.5', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'Shared', server: '1.2.3.4', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+            { type: 'shadowsocks', tag: 'Chain', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw', detour: 'Shared' },
+        ]
+    });
+    const dedupConfig = await new SingboxConfigBuilder(dedupInput, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
+    expect(dedupConfig.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['Keep']);
+
+    const httpClientInput = JSON.stringify({
+        http_clients: [{ tag: 'rules', detour: 'DROP' }],
+        route: { default_http_client: 'rules' },
+        outbounds: [
+            { type: 'vless', tag: 'DROP', server: '1.2.3.4', server_port: 443, uuid: '11111111-2222-3333-4444-555555555555', encryption: 'mlkem768x25519plus.native.0rtt.AAAA', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'KEEP', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+        ]
+    });
+    await expect(new SingboxConfigBuilder(httpClientInput, 'minimal', [], null, 'en-US', 'test', false, false, undefined, undefined, '1.14').build()).rejects.toThrow(/HTTP client "rules" detours through filtered outbound "DROP"/);
+});
+
+it('builds a valid custom rule group even when its name collided with a pruned detour proxy', async () => {
+    const input = JSON.stringify({
+        outbounds: [
+            { type: 'anytls', tag: 'TLS', server: '1.2.3.4', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'Chain', server: '1.2.3.5', server_port: 8388, method: 'aes-128-gcm', password: 'pw', detour: 'TLS' },
+            { type: 'shadowsocks', tag: 'Keep', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+        ]
+    });
+    const customRules = [{ name: 'Chain', domain_suffix: 'example.net' }];
+    const config = await new SingboxConfigBuilder(input, 'minimal', customRules, null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
+    const chainGroup = config.outbounds.find(o => o.tag === 'Chain' && o.type === 'selector');
+    expect(chainGroup).toBeDefined();
+    expect(chainGroup.outbounds).toContain('Keep');
+    expect(config.route.rules.some(r => r.outbound === 'Chain')).toBe(true);
+});
+
+it('allows filtered proxies named like system selectors and rejects broken clash_api UI download detours', async () => {
+    const colliding = [
+        'anytls://pw@1.2.3.4:443?sni=a.com#🚀%20Node%20Select',
+        `ss://${btoa('aes-128-gcm:pw')}@1.2.3.6:8388#Keep`
+    ].join('\n');
+    const okConfig = await new SingboxConfigBuilder(colliding, 'minimal', [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
+    expect(okConfig.outbounds.some(o => o.tag === '🚀 Node Select' && o.type === 'selector')).toBe(true);
+
+    const uiInput = JSON.stringify({
+        experimental: { clash_api: { external_ui_download_detour: 'TLS' } },
+        outbounds: [
+            { type: 'anytls', tag: 'TLS', server: '1.2.3.4', server_port: 443, password: 'pw', tls: { enabled: true, server_name: 'a.com' } },
+            { type: 'shadowsocks', tag: 'Keep', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
+        ]
+    });
+    await expect(new SingboxConfigBuilder(uiInput, 'minimal', [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build()).rejects.toThrow(/Clash API UI download detours through filtered outbound "TLS"/);
+});

@@ -19,6 +19,8 @@ export class BaseConfigBuilder {
         this.providerNodeNames = [];  // node names from provider subscriptions, for country enumeration only
         this.autoProviderDescriptors = undefined;
         this.subscriptionUserinfo = undefined;
+        this.strictInput = false;
+        this.subscriptionTarget = null;
     }
 
     async build() {
@@ -37,6 +39,7 @@ export class BaseConfigBuilder {
 
         // Try to parse the entire input as a config format (Sing-Box JSON or Clash YAML)
         const parseOptions = { target: this.subscriptionTarget };
+        const linkOptions = { strict: this.strictInput };
         const directResult = parseSubscriptionContent(input, parseOptions);
         if (directResult && typeof directResult === 'object' && directResult.type) {
             // It's a parsed config (singboxConfig or yamlConfig)
@@ -75,7 +78,9 @@ export class BaseConfigBuilder {
                         }
                     }
                 }
-            } catch (error) { if (this.subscriptionTarget === 'mihomo') throw error; }
+            } catch (error) {
+                if (this.strictInput) throw error;
+            }
         }
 
         // Otherwise, line-by-line processing (URLs, subscription content, remote lists, etc.)
@@ -95,7 +100,7 @@ export class BaseConfigBuilder {
 
                     try {
                         const fetchResult = await fetchSubscriptionWithFormat(trimmedUrl, this.userAgent);
-                        if (!fetchResult && this.subscriptionTarget === 'mihomo') throw new InvalidConfigError('An upstream subscription could not be downloaded or decoded');
+                        if (!fetchResult && this.strictInput) throw new InvalidConfigError('An upstream subscription could not be downloaded or decoded');
                         if (fetchResult) {
                             const { content, format, url: originalUrl, subscriptionUserinfo } = fetchResult;
 
@@ -114,6 +119,9 @@ export class BaseConfigBuilder {
 
                             // Otherwise parse the content as usual
                             const result = parseSubscriptionContent(content, parseOptions);
+                            if (this.strictInput && Array.isArray(result) && result.length === 0) {
+                                throw new InvalidConfigError('Upstream subscription has no valid nodes');
+                            }
                             if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
                                 if (result.config) {
                                     this.applyConfigOverrides(result.config);
@@ -133,24 +141,24 @@ export class BaseConfigBuilder {
                                     if (item && typeof item === 'object' && item.tag) {
                                         parsedItems.push(item);
                                     } else if (typeof item === 'string') {
-                                        const subResult = await ProxyParser.parse(item, this.userAgent, parseOptions);
+                                        const subResult = await ProxyParser.parse(item, this.userAgent, linkOptions);
                                         if (subResult) {
                                             parsedItems.push(subResult);
-                                        } else if (this.subscriptionTarget === 'mihomo') throw new InvalidConfigError('Unsupported node in upstream subscription');
+                                        } else if (this.strictInput) throw new InvalidConfigError('Unsupported node in upstream subscription');
                                     }
                                 }
                             }
                         }
                     } catch (error) {
-                        if (this.subscriptionTarget === 'mihomo') throw new InvalidConfigError(`Upstream subscription processing failed: ${error instanceof InvalidConfigError ? error.message : 'invalid response'}`);
+                        if (this.strictInput) throw new InvalidConfigError(`Upstream subscription processing failed: ${error instanceof InvalidConfigError ? error.message : 'invalid response'}`);
                         console.error('Error processing HTTP subscription:', error);
                     }
                     continue;
                 }
 
                 // Non-HTTP URLs (protocol URIs like ss://, vmess://, etc.)
-                const result = await ProxyParser.parse(processedUrl, this.userAgent, parseOptions);
-                if (!result && this.subscriptionTarget === 'mihomo') throw new InvalidConfigError('Unsupported or invalid subscription input');
+                const result = await ProxyParser.parse(processedUrl, this.userAgent, linkOptions);
+                if (!result && this.strictInput) throw new InvalidConfigError('Unsupported or invalid subscription input');
                 // Handle yamlConfig, singboxConfig, and surgeConfig types (they have the same structure)
                 if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
                     if (result.config) {
@@ -170,10 +178,10 @@ export class BaseConfigBuilder {
                         if (item && typeof item === 'object' && item.tag) {
                             parsedItems.push(item);
                         } else if (typeof item === 'string') {
-                            const subResult = await ProxyParser.parse(item, this.userAgent, parseOptions);
+                            const subResult = await ProxyParser.parse(item, this.userAgent, linkOptions);
                             if (subResult) {
                                 parsedItems.push(subResult);
-                            } else if (this.subscriptionTarget === 'mihomo') throw new InvalidConfigError('Unsupported node in subscription input');
+                            } else if (this.strictInput) throw new InvalidConfigError('Unsupported node in subscription input');
                         }
                     }
                 } else if (result) {
@@ -205,14 +213,14 @@ export class BaseConfigBuilder {
             const { parseSubscriptionContent } = await import('../parsers/subscription/subscriptionContentParser.js');
             const result = parseSubscriptionContent(content, { target: this.subscriptionTarget });
             const proxies = Array.isArray(result?.proxies) ? result.proxies : [];
-            if (this.subscriptionTarget === 'mihomo' && proxies.length === 0) throw new InvalidConfigError('Upstream proxy provider has no valid nodes');
+            if (this.strictInput && proxies.length === 0) throw new InvalidConfigError('Upstream proxy provider has no valid nodes');
             proxies.forEach(proxy => {
                 const name = proxy?.tag ?? proxy?.name;
                 if (typeof name === 'string' && name.trim()) {
                     this.providerNodeNames.push(name.trim());
                 }
             });
-        } catch (error) { if (this.subscriptionTarget === 'mihomo') throw error; }
+        } catch (error) { if (this.strictInput) throw error; }
     }
 
     getAutoProviderDescriptors(reservedNames = []) {
