@@ -89,6 +89,17 @@ Vitest + `@cloudflare/vitest-pool-workers`，配置 `vitest.config.js` 指向 `w
 - 通用 agent 规则放 `AGENTS.md` / `AGENTS.local.md`
 - Claude 本地设置写入 `.claude/settings.local.json`（不提交）
 
+## 工作区清理
+
+用户要求清理本项目时，默认按“只保留纯净 Git 源码与受保护本地配置”执行：先确保改动已提交，再用 `git status --ignored -s` 核对，将以下未追踪的生成物、缓存与本地工具链移入回收站（遵循全局删除规范，不得改动任何 Git 追踪文件）：
+
+- 临时目录与工具链/缓存：`.tmp/`、`.toolchain/`、`.cache/`、`.npm/`、`.wrangler/`、`.vercel/`、`coverage/`
+- 依赖与构建产物：`node_modules/`、`dist/`、`*.tsbuildinfo`
+
+**必须保留（绝不纳入清理）**：`.env`、`.env.*`、`.dev.vars`、`AGENTS.local.md`、`CLAUDE.local.md`、`.claude/settings.local.json`、`.roadmap/`。
+
+清理后核对 `git status --ignored -s` 仅保留上述受保护项（若存在），不触碰仓库外路径；后续恢复本地开发或运行 `npm test` 时再重建 `.toolchain/` 与 `node_modules/`。
+
 ## 文档参考
 
 代理工具配置问题查官方文档：
