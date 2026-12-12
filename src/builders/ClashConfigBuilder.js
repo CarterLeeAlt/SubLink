@@ -33,6 +33,53 @@ function assertMihomoConvertible(proxy) {
     }
 }
 
+function ensureRealityMlkemDefault(realityOpts) {
+    if (
+        realityOpts &&
+        typeof realityOpts === 'object' &&
+        !Array.isArray(realityOpts) &&
+        realityOpts['public-key'] &&
+        realityOpts['support-x25519mlkem768'] == null
+    ) {
+        // Modern Xray-core Reality servers reject handshakes without X25519MLKEM768 unless explicitly disabled.
+        realityOpts['support-x25519mlkem768'] = true;
+    }
+}
+
+function applyRealityMlkemDefaultToProxy(proxy) {
+    if (!proxy || typeof proxy !== 'object') return;
+    ensureRealityMlkemDefault(proxy['reality-opts']);
+    ensureRealityMlkemDefault(proxy['xhttp-opts']?.['download-settings']?.['reality-opts']);
+}
+
+function applyRealityMlkemDefaults(config) {
+    // Apply after deduplication and group merging so nodes differing only in an explicit true keep distinct group references.
+    if (Array.isArray(config.proxies)) {
+        config.proxies.forEach(applyRealityMlkemDefaultToProxy);
+    }
+    const providers = config['proxy-providers'];
+    if (providers && typeof providers === 'object' && !Array.isArray(providers)) {
+        const updatedProviders = { ...providers };
+        for (const [name, provider] of Object.entries(providers)) {
+            if (provider?.type === 'inline' && Array.isArray(provider.payload)) {
+                const copiedProvider = deepCopy(provider);
+                copiedProvider.payload.forEach(applyRealityMlkemDefaultToProxy);
+                updatedProviders[name] = copiedProvider;
+            }
+        }
+        config['proxy-providers'] = updatedProviders;
+    }
+}
+
+function buildClashRealityOpts(reality) {
+    if (!reality?.enabled) return undefined;
+    return {
+        'public-key': reality.public_key,
+        'short-id': reality.short_id,
+        'support-x25519mlkem768': reality.support_x25519mlkem768,
+    };
+}
+
 function toClashHttpOpts(transport) {
     const { method = 'GET', path, headers, host } = transport;
     const httpHeaders = { ...headers };
@@ -235,11 +282,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                         path: proxy.transport.path,
                         headers: proxy.transport.headers
                     } : undefined,
-                    'reality-opts': proxy.tls?.reality?.enabled ? {
-                        'public-key': proxy.tls.reality.public_key,
-                        'short-id': proxy.tls.reality.short_id,
-                        'support-x25519mlkem768': proxy.tls.reality.support_x25519mlkem768,
-                    } : undefined,
+                    'reality-opts': buildClashRealityOpts(proxy.tls?.reality),
                     'grpc-opts': proxy.transport?.type === 'grpc' ? {
                         'grpc-service-name': proxy.transport.service_name,
                     } : undefined,
@@ -283,11 +326,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                         path: proxy.transport.path,
                         headers: proxy.transport.headers
                     } : undefined,
-                    'reality-opts': proxy.tls?.reality?.enabled ? {
-                        'public-key': proxy.tls.reality.public_key,
-                        'short-id': proxy.tls.reality.short_id,
-                        'support-x25519mlkem768': proxy.tls.reality.support_x25519mlkem768,
-                    } : undefined,
+                    'reality-opts': buildClashRealityOpts(proxy.tls?.reality),
                     'grpc-opts': proxy.transport?.type === 'grpc' ? {
                         'grpc-service-name': proxy.transport.service_name,
                     } : undefined,
@@ -748,6 +787,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             this.config['external-ui-url'] = uiUrl;
             this.config['secret'] = secret;
         }
+
+        applyRealityMlkemDefaults(this.config);
 
         return yaml.dump(this.config);
     }

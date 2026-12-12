@@ -8,7 +8,7 @@ The reference is tagged source and the executable, not an unpinned documentation
 
 ## Supported paths
 
-- Native Mihomo YAML nodes retain their fields without the cross-format intermediate model, including current TLS, Reality, transport and protocol-specific fields. Provider-only configurations are retained; unsupported native protocols are rejected.
+- Native Mihomo YAML nodes retain their fields without the cross-format intermediate model, including current TLS, Reality, transport and protocol-specific fields. Reality nodes with a `public-key` (including inline `proxy-providers` payloads) default `reality-opts.support-x25519mlkem768` to `true` unless explicitly set (including `false`). Provider-only configurations are retained; unsupported native protocols are rejected.
 - URI/cross-format conversion covers SS, VMess, VLESS, Trojan, Hysteria2, TUIC and AnyTLS. Hysteria 1 URI conversion is rejected; supply native Hysteria 1 YAML instead of renaming the protocol to Hysteria2.
 - VLESS XHTTP URIs preserve host/path/mode and mapped extra fields: `headers`, `noGRPCHeader`, `xPaddingBytes`, `scMaxEachPostBytes`, `scMinPostsIntervalMs`. Other extra fields require native YAML, not silent loss. Native XHTTP options are retained.
 - Supported URI paths retain ALPN, explicit certificate verification flags and client fingerprints. Unsupported transports or Hysteria2 URI options fail explicitly.
