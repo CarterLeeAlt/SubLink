@@ -2,10 +2,27 @@ import http from 'http';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 
-export function startNodeHttpServer(app, { port = 8787, logger = console } = {}) {
+const VALID_FORWARDED_PROTO = /^https?$/i;
+
+function parseForwardedHost(protocol, candidate) {
+    if (!candidate || /[\s\x00-\x1f\x7f/?#@\\]/.test(candidate)) {
+        return '';
+    }
+    try {
+        const parsed = new URL(`${protocol}://${candidate}`);
+        if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+            return '';
+        }
+        return parsed.host;
+    } catch {
+        return '';
+    }
+}
+
+export function startNodeHttpServer(app, { port = 8787, logger = console, trustProxy = false } = {}) {
     const server = http.createServer(async (req, res) => {
         try {
-            const request = toRequest(req);
+            const request = toRequest(req, { trustProxy });
             const response = await app.fetch(request);
             await sendResponse(res, response);
         } catch (error) {
@@ -22,9 +39,12 @@ export function startNodeHttpServer(app, { port = 8787, logger = console } = {})
     return server;
 }
 
-function toRequest(req) {
-    const protocol = req.headers['x-forwarded-proto'] || 'http';
-    const host = req.headers.host || 'localhost';
+function toRequest(req, { trustProxy = false } = {}) {
+    // Only honor forwarded origin headers when deployed behind a trusted proxy.
+    const forwardedProto = trustProxy ? req.headers['x-forwarded-proto']?.split(',')[0].trim().toLowerCase() : '';
+    const protocol = VALID_FORWARDED_PROTO.test(forwardedProto) ? forwardedProto : 'http';
+    const forwardedHost = trustProxy ? req.headers['x-forwarded-host']?.split(',')[0].trim() : '';
+    const host = parseForwardedHost(protocol, forwardedHost) || req.headers.host || 'localhost';
     const url = `${protocol}://${host}${req.url}`;
     const method = req.method || 'GET';
     const headers = new Headers();

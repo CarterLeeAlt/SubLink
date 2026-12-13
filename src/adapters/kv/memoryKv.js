@@ -26,6 +26,13 @@ export class MemoryKVAdapter {
         }
     }
 
+    async putIfAbsent(key, value, options = {}) {
+        if (this.store.has(key) && !this.isExpired(key)) return false;
+        // The check and the synchronous part of put must stay in the same turn.
+        await this.put(key, value, options);
+        return true;
+    }
+
     async delete(key) {
         this.store.delete(key);
         this.clearExpiration(key);

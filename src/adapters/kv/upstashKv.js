@@ -13,11 +13,12 @@ export class UpstashKVAdapter {
     }
 
     async put(key, value, options = {}) {
-        const command = ['SET', key, value];
-        if (options.expirationTtl) {
-            command.push('EX', String(Math.floor(options.expirationTtl)));
-        }
-        await this.execute(command);
+        await this.execute(['SET', key, value, ...expirationArgs(options.expirationTtl)]);
+    }
+
+    async putIfAbsent(key, value, options = {}) {
+        const result = await this.execute(['SET', key, value, ...expirationArgs(options.expirationTtl), 'NX']);
+        return result === 'OK';
     }
 
     async delete(key) {
@@ -44,4 +45,8 @@ export class UpstashKVAdapter {
         }
         return payload.result;
     }
+}
+
+function expirationArgs(ttl) {
+    return ttl ? ['EX', String(Math.floor(ttl))] : [];
 }

@@ -69,6 +69,13 @@ export const formLogicFn = (t) => {
             }
         };
 
+        const requireConfigObject = (config) => {
+            if (!config || typeof config !== 'object' || Object.getPrototypeOf(config) !== Object.prototype) {
+                throw new Error('Config must be a plain object');
+            }
+            return config;
+        };
+
         return {
             input: '',
             showAdvanced: false,
@@ -138,7 +145,6 @@ export const formLogicFn = (t) => {
                 this.customUA = localStorage.getItem('userAgent') || '';
                 this.configEditor = localStorage.getItem('configEditor') || '';
                 this.configType = localStorage.getItem('configType') || 'singbox';
-                this.customShortCode = localStorage.getItem('customShortCode') || '';
                 const initialUrlParams = new URLSearchParams(window.location.search);
                 this.currentConfigId = initialUrlParams.get('configId') || '';
 
@@ -175,7 +181,6 @@ export const formLogicFn = (t) => {
                     localStorage.setItem('configType', val);
                     this.resetConfigValidation();
                 });
-                this.$watch('customShortCode', val => localStorage.setItem('customShortCode', val));
                 this.$watch('accordionSections', val => localStorage.setItem('accordionSections', JSON.stringify(val)), { deep: true });
             },
 
@@ -255,7 +260,7 @@ export const formLogicFn = (t) => {
                 if (this.configType === 'surge') {
                     try {
                         const { configObject } = parseSurgeConfigInput(this.configEditor);
-                        payloadContent = JSON.stringify(configObject);
+                        payloadContent = JSON.stringify(requireConfigObject(configObject));
                     } catch (parseError) {
                         const prefix = window.APP_TRANSLATIONS.configValidationError || 'Config validation error:';
                         alert(`${prefix} ${parseError?.message || ''}`.trim());
@@ -306,25 +311,23 @@ export const formLogicFn = (t) => {
                 }
 
                 try {
-                    if (this.configType === 'clash') {
+                    const isClash = this.configType === 'clash';
+                    let parsed;
+                    if (isClash) {
                         if (!window.jsyaml || !window.jsyaml.load) {
                             throw new Error(window.APP_TRANSLATIONS.parserUnavailable || 'Parser unavailable. Please refresh and try again.');
                         }
-                        window.jsyaml.load(content);
-                        this.configValidationState = 'success';
-                        this.configValidationMessage =
-                            window.APP_TRANSLATIONS.validYamlConfig || 'YAML config is valid';
+                        parsed = window.jsyaml.load(content);
                     } else if (this.configType === 'surge') {
-                        parseSurgeConfigInput(this.configEditor);
-                        this.configValidationState = 'success';
-                        this.configValidationMessage =
-                            window.APP_TRANSLATIONS.validJsonConfig || 'JSON config is valid';
+                        parsed = parseSurgeConfigInput(this.configEditor).configObject;
                     } else {
-                        JSON.parse(content);
-                        this.configValidationState = 'success';
-                        this.configValidationMessage =
-                            window.APP_TRANSLATIONS.validJsonConfig || 'JSON config is valid';
+                        parsed = JSON.parse(content);
                     }
+                    requireConfigObject(parsed);
+                    this.configValidationState = 'success';
+                    this.configValidationMessage = isClash
+                        ? window.APP_TRANSLATIONS.validYamlConfig || 'YAML config is valid'
+                        : window.APP_TRANSLATIONS.validJsonConfig || 'JSON config is valid';
                 } catch (error) {
                     this.configValidationState = 'error';
                     const prefix = window.APP_TRANSLATIONS.configValidationError || 'Config validation error: ';
@@ -347,8 +350,6 @@ export const formLogicFn = (t) => {
                     this.generatedLinks = null;
                     this.shortenedLinks = null;
                     this.customShortCode = '';
-                    // Also clear from localStorage
-                    localStorage.removeItem('customShortCode');
                 }
             },
 
@@ -380,9 +381,11 @@ export const formLogicFn = (t) => {
 
                     if (this.groupByCountry) params.append('group_by_country', 'true');
                     if (this.includeAutoSelect) params.append('include_auto_select', 'true');
-                    if (this.enableClashUI) params.append('enable_clash_ui', 'true');
-                    if (this.externalController) params.append('external_controller', this.externalController);
-                    if (this.externalUiDownloadUrl) params.append('external_ui_download_url', this.externalUiDownloadUrl);
+                    if (this.enableClashUI === true) {
+                        params.append('enable_clash_ui', 'true');
+                        if (this.externalController) params.append('external_controller', this.externalController);
+                        if (this.externalUiDownloadUrl) params.append('external_ui_download_url', this.externalUiDownloadUrl);
+                    }
 
                     // Add configId if present in URL
                     const urlParams = new URLSearchParams(window.location.search);
@@ -423,59 +426,34 @@ export const formLogicFn = (t) => {
                     return;
                 }
 
-                if (!this.generatedLinks) {
+                if (!this.generatedLinks || this.shortening) {
                     return;
                 }
 
                 this.shortening = true;
                 try {
                     const origin = window.location.origin;
-                    const shortened = {};
-
-                    // Use custom short code if provided, otherwise let backend generate it once
-                    let shortCode = this.customShortCode.trim();
-                    let isFirstRequest = true;
-
-                    // Shorten each link type
-                    for (const [type, url] of Object.entries(this.generatedLinks)) {
-                        try {
-                            // First request: custom code or backend-generated; later ones reuse it
-                            const response = await fetch(`${origin}/shorten-v2`, {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify(shortCode ? { url, shortCode } : { url })
-                            });
-                            if (!response.ok) {
-                                throw new Error(`Failed to shorten ${type} link`);
-                            }
-                            const returnedCode = await response.text();
-
-                            // If this is the first request and no custom code was provided,
-                            // use the backend-generated code for all subsequent requests
-                            if (isFirstRequest && !shortCode) {
-                                shortCode = returnedCode;
-                            }
-                            isFirstRequest = false;
-
-                            // Map types to their corresponding path prefixes
-                            const prefixMap = {
-                                xray: 'x',
-                                singbox: 'b',
-                                clash: 'c',
-                                surge: 's'
-                            };
-
-                            shortened[type] = `${origin}/${prefixMap[type]}/${returnedCode}`;
-                        } catch (error) {
-                            console.error(`Error shortening ${type} link:`, error);
-                            throw error;
-                        }
+                    const [url] = Object.values(this.generatedLinks);
+                    const shortCode = this.customShortCode.trim();
+                    const response = await fetch(`${origin}/shorten-v2`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(shortCode ? { url, shortCode } : { url })
+                    });
+                    const returnedCode = (await response.text()).trim();
+                    if (!response.ok || !returnedCode) {
+                        throw new Error(returnedCode || response.statusText || 'Missing short code');
                     }
 
-                    this.shortenedLinks = shortened;
+                    this.shortenedLinks = {
+                        xray: `${origin}/x/${returnedCode}`,
+                        singbox: `${origin}/b/${returnedCode}`,
+                        clash: `${origin}/c/${returnedCode}`,
+                        surge: `${origin}/s/${returnedCode}`
+                    };
                 } catch (error) {
                     console.error('Error shortening links:', error);
-                    alert(window.APP_TRANSLATIONS.shortenFailed);
+                    alert(`${window.APP_TRANSLATIONS.shortenFailed}: ${error.message}`);
                 } finally {
                     this.shortening = false;
                 }
@@ -619,17 +597,11 @@ export const formLogicFn = (t) => {
                 // Extract other parameters
                 this.groupByCountry = params.get('group_by_country') === 'true';
                 this.includeAutoSelect = params.get('include_auto_select') === 'true';
-                this.enableClashUI = params.get('enable_clash_ui') === 'true';
-
-                const externalController = params.get('external_controller');
-                if (externalController) {
-                    this.externalController = externalController;
-                }
-
-                const externalUiDownloadUrl = params.get('external_ui_download_url');
-                if (externalUiDownloadUrl) {
-                    this.externalUiDownloadUrl = externalUiDownloadUrl;
-                }
+                this.externalController = params.get('external_controller') || '';
+                this.externalUiDownloadUrl = params.get('external_ui_download_url') || '';
+                const explicitClashUi = params.get('enable_clash_ui');
+                this.enableClashUI = explicitClashUi === 'true' ||
+                    (explicitClashUi === null && Boolean(this.externalController || this.externalUiDownloadUrl));
 
                 const ua = params.get('ua');
                 if (ua) {
@@ -644,7 +616,7 @@ export const formLogicFn = (t) => {
 
                 // Expand advanced options if any advanced settings are present
                 if (selectedRules || customRules || this.groupByCountry || this.includeAutoSelect || this.enableClashUI ||
-                    externalController || externalUiDownloadUrl || ua || configId) {
+                    ua || configId) {
                     this.showAdvanced = true;
                 }
             }

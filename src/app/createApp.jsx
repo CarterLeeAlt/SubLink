@@ -13,13 +13,16 @@ import { SurgeConfigBuilder } from '../builders/SurgeConfigBuilder.js';
 import { createTranslator, resolveLanguage } from '../i18n/index.js';
 import { encodeBase64, tryDecodeSubscriptionLines } from '../utils.js';
 import { APP_NAME, APP_SUBTITLE } from '../constants.js';
-import { ShortLinkService } from '../services/shortLinkService.js';
+import { SHORT_CODE_PATTERN, ShortLinkService } from '../services/shortLinkService.js';
 import { ConfigStorageService } from '../services/configStorageService.js';
-import { ServiceError, MissingDependencyError } from '../services/errors.js';
+import { ServiceError, InvalidPayloadError, MissingDependencyError } from '../services/errors.js';
+import { fetchSubscriptionText } from '../parsers/subscription/httpSubscriptionFetcher.js';
 import { normalizeRuntime } from '../runtime/runtimeConfig.js';
 import { PREDEFINED_RULE_SETS, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateSubconverterConfig } from '../config/index.js';
 
 const DEFAULT_USER_AGENT = 'curl/7.74.0';
+const SHORT_LINK_ROUTES = { b: 'singbox', c: 'clash', x: 'xray', s: 'surge' };
+const XRAY_PROXY_URI = /^(ss|ssr|vmess|vless|trojan|hysteria|hysteria2|hy2|tuic|anytls|socks[45]?|wireguard|https?):\/\/\S/i;
 
 export function createApp(bindings = {}) {
     const runtime = normalizeRuntime(bindings);
@@ -69,154 +72,134 @@ export function createApp(bindings = {}) {
         );
     });
 
-    app.get('/singbox', async (c) => {
+    async function renderSingbox(c, params) {
+        const config = params.get('config');
+        if (!config) throw new InvalidPayloadError('Missing config parameter');
+
+        const {
+            selectedRules,
+            customRules,
+            lang,
+            ua,
+            groupByCountry,
+            includeAutoSelect,
+            enableClashUI,
+            externalController,
+            externalUiDownloadUrl,
+            configId
+        } = readBuilderOptions(c, params);
+        const requestedVersion = params.get('singbox_version') || params.get('sb_version') || params.get('sb_ver');
+        const singboxConfigVersion = resolveSingboxConfigVersion(requestedVersion, getRequestHeader(c.req, 'User-Agent'));
+
+        let baseConfig = singboxConfigVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
+        if (configId?.startsWith('singbox_')) {
+            const storage = requireConfigStorage(services.configStorage);
+            baseConfig = await storage.getConfigById(configId) ?? baseConfig;
+        }
+
+        const builder = new SingboxConfigBuilder(
+            config,
+            selectedRules,
+            customRules,
+            baseConfig,
+            lang,
+            ua,
+            groupByCountry,
+            enableClashUI,
+            externalController,
+            externalUiDownloadUrl,
+            singboxConfigVersion,
+            includeAutoSelect
+        );
+        await builder.build();
+        const userinfo = builder.getSubscriptionUserinfo();
+        if (userinfo) c.header('subscription-userinfo', userinfo);
+        return c.json(builder.config);
+    }
+
+    async function renderClash(c, params) {
+        const config = params.get('config');
+        if (!config) throw new InvalidPayloadError('Missing config parameter');
+
+        const {
+            selectedRules,
+            customRules,
+            lang,
+            ua,
+            groupByCountry,
+            includeAutoSelect,
+            enableClashUI,
+            externalController,
+            externalUiDownloadUrl,
+            configId
+        } = readBuilderOptions(c, params);
+        let baseConfig;
+        if (configId?.startsWith('clash_')) {
+            const storage = requireConfigStorage(services.configStorage);
+            baseConfig = await storage.getConfigById(configId);
+        }
+
+        const builder = new ClashConfigBuilder(
+            config,
+            selectedRules,
+            customRules,
+            baseConfig,
+            lang,
+            ua,
+            groupByCountry,
+            enableClashUI,
+            externalController,
+            externalUiDownloadUrl,
+            includeAutoSelect
+        );
+        const output = await builder.build();
+        const userinfo = builder.getSubscriptionUserinfo();
+        const headers = { 'Content-Type': 'text/yaml; charset=utf-8', 'X-Mihomo-Version': mihomoContract.version, 'X-Sublink-Contract': mihomoContract.contract };
+        if (userinfo) headers['subscription-userinfo'] = userinfo;
+        return c.text(output, 200, headers);
+    }
+
+    async function renderSurge(c, params, subscriptionUrl) {
+        const config = params.get('config');
+        if (!config) throw new InvalidPayloadError('Missing config parameter');
+
+        const { selectedRules, customRules, lang, ua, groupByCountry, includeAutoSelect, configId } = readBuilderOptions(c, params);
+        let baseConfig;
+        if (configId?.startsWith('surge_')) {
+            const storage = requireConfigStorage(services.configStorage);
+            baseConfig = await storage.getConfigById(configId);
+        }
+
+        const builder = new SurgeConfigBuilder(
+            config,
+            selectedRules,
+            customRules,
+            baseConfig,
+            lang,
+            ua,
+            groupByCountry,
+            includeAutoSelect
+        );
+        builder.setSubscriptionUrl(subscriptionUrl);
+        const output = await builder.build();
+        const userinfo = builder.getSubscriptionUserinfo();
+        if (userinfo) c.header('subscription-userinfo', userinfo);
+        return c.text(output);
+    }
+
+    const renderFromQuery = (render) => async (c) => {
         try {
-            const config = c.req.query('config');
-            if (!config) {
-                return c.text('Missing config parameter', 400);
-            }
-
-            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
-            const ua = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-            const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const includeAutoSelect = parseBooleanFlag(c.req.query('include_auto_select'));
-            const enableClashUI = parseBooleanFlag(c.req.query('enable_clash_ui'));
-            const externalController = c.req.query('external_controller');
-            const externalUiDownloadUrl = c.req.query('external_ui_download_url');
-            const configId = c.req.query('configId');
-            const lang = c.get('lang');
-
-            const requestedSingboxVersion = c.req.query('singbox_version') || c.req.query('sb_version') || c.req.query('sb_ver');
-            const requestUserAgent = getRequestHeader(c.req, 'User-Agent');
-            const singboxConfigVersion = resolveSingboxConfigVersion(requestedSingboxVersion, requestUserAgent);
-
-            let baseConfig = singboxConfigVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
-            if (configId?.startsWith('singbox_')) {
-                const storage = requireConfigStorage(services.configStorage);
-                const storedConfig = await storage.getConfigById(configId);
-                if (storedConfig) {
-                    baseConfig = storedConfig;
-                }
-            }
-
-            const builder = new SingboxConfigBuilder(
-                config,
-                selectedRules,
-                customRules,
-                baseConfig,
-                lang,
-                ua,
-                groupByCountry,
-                enableClashUI,
-                externalController,
-                externalUiDownloadUrl,
-                singboxConfigVersion,
-                includeAutoSelect
-            );
-            await builder.build();
-            const userinfo = builder.getSubscriptionUserinfo();
-            if (userinfo) {
-                c.header('subscription-userinfo', userinfo);
-            }
-            return c.json(builder.config);
+            const url = new URL(c.req.url);
+            return await render(c, url.searchParams, c.req.url);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }
-    });
+    };
 
-    app.get('/clash', async (c) => {
-        try {
-            const config = c.req.query('config');
-            if (!config) {
-                return c.text('Missing config parameter', 400);
-            }
-
-            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
-            const ua = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-            const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const includeAutoSelect = parseBooleanFlag(c.req.query('include_auto_select'));
-            const enableClashUI = parseBooleanFlag(c.req.query('enable_clash_ui'));
-            const externalController = c.req.query('external_controller');
-            const externalUiDownloadUrl = c.req.query('external_ui_download_url');
-            const configId = c.req.query('configId');
-            const lang = c.get('lang');
-
-            let baseConfig;
-            if (configId?.startsWith('clash_')) {
-                const storage = requireConfigStorage(services.configStorage);
-                baseConfig = await storage.getConfigById(configId);
-            }
-
-            const builder = new ClashConfigBuilder(
-                config,
-                selectedRules,
-                customRules,
-                baseConfig,
-                lang,
-                ua,
-                groupByCountry,
-                enableClashUI,
-                externalController,
-                externalUiDownloadUrl,
-                includeAutoSelect
-            );
-            await builder.build();
-            const userinfo = builder.getSubscriptionUserinfo();
-            const headers = { 'Content-Type': 'text/yaml; charset=utf-8', 'X-Mihomo-Version': mihomoContract.version, 'X-Sublink-Contract': mihomoContract.contract };
-            if (userinfo) {
-                headers['subscription-userinfo'] = userinfo;
-            }
-            return c.text(builder.formatConfig(), 200, headers);
-        } catch (error) {
-            return handleError(c, error, runtime.logger);
-        }
-    });
-
-    app.get('/surge', async (c) => {
-        try {
-            const config = c.req.query('config');
-            if (!config) {
-                return c.text('Missing config parameter', 400);
-            }
-
-            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
-            const ua = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-            const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const includeAutoSelect = parseBooleanFlag(c.req.query('include_auto_select'));
-            const configId = c.req.query('configId');
-            const lang = c.get('lang');
-
-            let baseConfig;
-            if (configId?.startsWith('surge_')) {
-                const storage = requireConfigStorage(services.configStorage);
-                baseConfig = await storage.getConfigById(configId);
-            }
-
-            const builder = new SurgeConfigBuilder(
-                config,
-                selectedRules,
-                customRules,
-                baseConfig,
-                lang,
-                ua,
-                groupByCountry,
-                includeAutoSelect
-            );
-            builder.setSubscriptionUrl(c.req.url);
-            await builder.build();
-
-            const userinfo = builder.getSubscriptionUserinfo();
-            if (userinfo) {
-                c.header('subscription-userinfo', userinfo);
-            }
-            return c.text(builder.formatConfig());
-        } catch (error) {
-            return handleError(c, error, runtime.logger);
-        }
-    });
+    app.get('/singbox', renderFromQuery(renderSingbox));
+    app.get('/clash', renderFromQuery(renderClash));
+    app.get('/surge', renderFromQuery(renderSurge));
+    app.get('/xray', renderFromQuery(renderXray));
 
     app.get('/subconverter', (c) => {
         try {
@@ -261,55 +244,42 @@ export function createApp(bindings = {}) {
         }
     });
 
-    app.get('/xray', async (c) => {
-        const inputString = c.req.query('config');
-        if (!inputString) {
-            return c.text('Missing config parameter', 400);
-        }
+    async function renderXray(c, params) {
+        const inputString = params.get('config');
+        if (!inputString) throw new InvalidPayloadError('Missing config parameter');
 
-        const proxylist = inputString.split('\n');
         const finalProxyList = [];
         let subscriptionUserinfo;
-        const userAgent = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-        const headers = { 'User-Agent': userAgent };
+        const headers = { 'User-Agent': readUserAgent(c, params) };
 
-        for (const proxy of proxylist) {
-            const trimmedProxy = proxy.trim();
-            if (!trimmedProxy) continue;
+        for (const line of inputString.split('\n')) {
+            const input = line.trim();
+            if (!input) continue;
 
-            if (trimmedProxy.startsWith('http://') || trimmedProxy.startsWith('https://')) {
+            let processed;
+            if (/^https?:\/\//i.test(input)) {
                 try {
-                    const response = await fetch(trimmedProxy, { method: 'GET', headers });
-                    const fetchedUserinfo = response.headers.get('subscription-userinfo');
-                    if (fetchedUserinfo && subscriptionUserinfo === undefined) {
-                        subscriptionUserinfo = fetchedUserinfo;
-                    }
-                    const text = await response.text();
-                    let processed = tryDecodeSubscriptionLines(text, { decodeUriComponent: true });
-                    if (!Array.isArray(processed)) processed = [processed];
-                    finalProxyList.push(...processed.filter(item => typeof item === 'string' && item.trim() !== ''));
-                } catch (e) {
-                    runtime.logger.warn('Failed to fetch the proxy', e);
+                    const { text, response } = await fetchSubscriptionText(input, { headers });
+                    subscriptionUserinfo ||= response.headers.get('subscription-userinfo');
+                    processed = tryDecodeSubscriptionLines(text, { decodeUriComponent: true });
+                } catch (error) {
+                    runtime.logger.warn('Failed to fetch the proxy', error);
+                    continue;
                 }
             } else {
-                let processed = tryDecodeSubscriptionLines(trimmedProxy);
-                if (!Array.isArray(processed)) processed = [processed];
-                finalProxyList.push(...processed.filter(item => typeof item === 'string' && item.trim() !== ''));
+                processed = tryDecodeSubscriptionLines(input);
+            }
+
+            for (const node of Array.isArray(processed) ? processed : [processed]) {
+                if (XRAY_PROXY_URI.test(node)) finalProxyList.push(node);
             }
         }
 
-        const finalString = finalProxyList.join('\n');
-        if (!finalString) {
-            return c.text('Missing config parameter', 400);
-        }
+        if (!finalProxyList.length) throw new InvalidPayloadError('No valid proxy nodes');
 
-        const responseHeaders = {};
-        if (subscriptionUserinfo) {
-            responseHeaders['subscription-userinfo'] = subscriptionUserinfo;
-        }
-
-        return c.text(encodeBase64(finalString), 200, responseHeaders);
-    });
+        if (subscriptionUserinfo) c.header('subscription-userinfo', subscriptionUserinfo);
+        return c.text(encodeBase64(finalProxyList.join('\n')));
+    }
 
     // POST keeps long subscription URLs out of the request line, which
     // Cloudflare rejects with 414 past its URI limit; GET stays for API callers.
@@ -319,19 +289,18 @@ export function createApp(bindings = {}) {
             if (!url || typeof url !== 'string') {
                 return c.text('Missing URL parameter', 400);
             }
-            if (shortCode !== undefined && shortCode !== null && typeof shortCode !== 'string') {
-                return c.text('Invalid shortCode parameter', 400);
-            }
             let parsedUrl;
             try {
                 parsedUrl = new URL(url);
             } catch {
                 return c.text('Invalid URL parameter', 400);
             }
-            const queryString = parsedUrl.search;
+            if (!parsedUrl.searchParams.get('config')?.trim()) {
+                throw new InvalidPayloadError('Missing config parameter');
+            }
 
             const shortLinks = requireShortLinkService(services.shortLinks);
-            const code = await shortLinks.createShortLink(queryString, shortCode);
+            const code = await shortLinks.createShortLink(parsedUrl.search, shortCode);
             return c.text(code);
         } catch (error) {
             return handleError(c, error, runtime.logger);
@@ -341,35 +310,35 @@ export function createApp(bindings = {}) {
     app.get('/shorten-v2', shortenHandler(async (c) => ({ url: c.req.query('url'), shortCode: c.req.query('shortCode') })));
     app.post('/shorten-v2', shortenHandler(async (c) => (await c.req.json().catch(() => null)) ?? {}));
 
-    const redirectHandler = (prefix) => async (c) => {
+    const renderShortLink = (render) => async (c) => {
         try {
             const code = c.req.param('code');
             const shortLinks = requireShortLinkService(services.shortLinks);
             const originalParam = await shortLinks.resolveShortCode(code);
             if (!originalParam) return c.text('Short URL not found', 404);
 
-            const url = new URL(c.req.url);
-            return c.redirect(`${url.origin}/${prefix}${originalParam}`);
+            return await render(c, new URLSearchParams(originalParam), c.req.url);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }
     };
 
-    app.get('/s/:code', redirectHandler('surge'));
-    app.get('/b/:code', redirectHandler('singbox'));
-    app.get('/c/:code', redirectHandler('clash'));
-    app.get('/x/:code', redirectHandler('xray'));
+    app.get('/s/:code', renderShortLink(renderSurge));
+    app.get('/b/:code', renderShortLink(renderSingbox));
+    app.get('/c/:code', renderShortLink(renderClash));
+    app.get('/x/:code', renderShortLink(renderXray));
 
     app.post('/config', async (c) => {
         try {
-            const { type, content } = await c.req.json();
+            const payload = await c.req.json().catch(() => null);
+            if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                throw new InvalidPayloadError('Request body must be a JSON object');
+            }
+            const { type, content } = payload;
             const storage = requireConfigStorage(services.configStorage);
             const configId = await storage.saveConfig(type, content);
             return c.text(configId);
         } catch (error) {
-            if (error instanceof SyntaxError) {
-                return c.text(`Invalid format: ${error.message}`, 400);
-            }
             return handleError(c, error, runtime.logger);
         }
     });
@@ -387,18 +356,17 @@ export function createApp(bindings = {}) {
                 return c.text(t('invalidShortUrl'), 400);
             }
             const pathParts = urlObj.pathname.split('/');
-            if (pathParts.length < 3) return c.text(t('invalidShortUrl'), 400);
-
-            const prefix = pathParts[1];
-            const shortCode = pathParts[2];
-            if (!['b', 'c', 'x', 's'].includes(prefix)) return c.text(t('invalidShortUrl'), 400);
+            const [, prefix, shortCode] = pathParts;
+            if (urlObj.origin !== new URL(c.req.url).origin || pathParts.length !== 3 ||
+                !Object.hasOwn(SHORT_LINK_ROUTES, prefix) || !SHORT_CODE_PATTERN.test(shortCode)) {
+                return c.text(t('invalidShortUrl'), 400);
+            }
 
             const shortLinks = requireShortLinkService(services.shortLinks);
             const originalParam = await shortLinks.resolveShortCode(shortCode);
             if (!originalParam) return c.text(t('shortUrlNotFound'), 404);
 
-            const mapping = { b: 'singbox', c: 'clash', x: 'xray', s: 'surge' };
-            const originalUrl = `${urlObj.origin}/${mapping[prefix]}${originalParam}`;
+            const originalUrl = `${urlObj.origin}/${SHORT_LINK_ROUTES[prefix]}${originalParam}`;
             return c.json({ originalUrl });
         } catch (error) {
             return handleError(c, error, runtime.logger);
@@ -418,6 +386,27 @@ export function createApp(bindings = {}) {
     });
 
     return app;
+}
+
+function readUserAgent(c, params) {
+    return params.get('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
+}
+
+function readBuilderOptions(c, params) {
+    // Explicit disable must prevent leftover controller parameters from turning Clash API back on.
+    const clashUiDisabled = params.get('enable_clash_ui') === 'false';
+    return {
+        selectedRules: parseSelectedRules(params.get('selectedRules')),
+        customRules: parseJsonArray(params.get('customRules')),
+        lang: params.get('lang') || c.get('lang'),
+        ua: readUserAgent(c, params),
+        groupByCountry: parseBooleanFlag(params.get('group_by_country')),
+        includeAutoSelect: parseBooleanFlag(params.get('include_auto_select')),
+        enableClashUI: parseBooleanFlag(params.get('enable_clash_ui')),
+        externalController: clashUiDisabled ? null : params.get('external_controller'),
+        externalUiDownloadUrl: clashUiDisabled ? null : params.get('external_ui_download_url'),
+        configId: params.get('configId')
+    };
 }
 
 export function parseSelectedRules(raw) {

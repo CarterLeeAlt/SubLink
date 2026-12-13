@@ -33,4 +33,21 @@ describe('MemoryKVAdapter', () => {
         await vi.advanceTimersByTimeAsync(60 * 60 * 24 * 31 * 1000);
         expect(await kv.get('k')).toBe('v');
     });
+
+    it('conditionally writes at most once and gives the new value its own TTL after expiration', async () => {
+        vi.useFakeTimers();
+        const kv = new MemoryKVAdapter();
+        const results = await Promise.all([
+            kv.putIfAbsent('k', 'first', { expirationTtl: 2 }),
+            kv.putIfAbsent('k', 'second', { expirationTtl: 1 })
+        ]);
+        expect(results).toEqual([true, false]);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await kv.get('k')).toBe('first');
+        await vi.advanceTimersByTimeAsync(1000);
+        await expect(kv.putIfAbsent('k', 'replacement', { expirationTtl: 1 })).resolves.toBe(true);
+        expect(await kv.get('k')).toBe('replacement');
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(await kv.get('k')).toBeNull();
+    });
 });

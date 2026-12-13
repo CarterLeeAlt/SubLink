@@ -19,13 +19,12 @@ export class RedisKVAdapter {
     }
 
     async put(key, value, options = {}) {
-        const ttlSeconds = normalizeTtl(options.expirationTtl);
-        const formattedKey = this.formatKey(key);
-        if (typeof ttlSeconds === 'number') {
-            await this.client.set(formattedKey, value, 'EX', ttlSeconds);
-        } else {
-            await this.client.set(formattedKey, value);
-        }
+        await this.client.set(this.formatKey(key), value, ...expirationArgs(options.expirationTtl));
+    }
+
+    async putIfAbsent(key, value, options = {}) {
+        const result = await this.client.set(this.formatKey(key), value, ...expirationArgs(options.expirationTtl), 'NX');
+        return result === 'OK';
     }
 
     async delete(key) {
@@ -39,8 +38,7 @@ export class RedisKVAdapter {
     }
 }
 
-function normalizeTtl(ttl) {
-    if (!ttl && ttl !== 0) return null;
-    const parsed = Math.floor(Number(ttl));
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+function expirationArgs(ttl) {
+    const ttlSeconds = Math.floor(Number(ttl));
+    return Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? ['EX', ttlSeconds] : [];
 }

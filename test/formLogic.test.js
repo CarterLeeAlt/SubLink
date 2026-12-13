@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import yaml from 'js-yaml';
 import { formLogicFn } from '../src/components/formLogic.js';
 
 function createFormData(savedSettings = {}) {
-  const fakeWindow = { location: new URL('https://sublink.example/'), APP_TRANSLATIONS: {}, PREDEFINED_RULE_SETS: {} };
+  const fakeWindow = { location: new URL('https://sublink.example/'), APP_TRANSLATIONS: {}, PREDEFINED_RULE_SETS: {}, jsyaml: yaml };
   const storage = { getItem: key => savedSettings[key] ?? null };
   const document = { querySelector: () => null };
   const load = new Function('window', 'localStorage', 'document', 'setTimeout',
@@ -97,5 +98,55 @@ describe('general settings', () => {
 
     expect(settingsState(data)).toEqual([false, false, false]);
     expect(data.showAdvanced).toBe(false);
+  });
+
+  it.each([
+    ['external_controller', 'externalController', 'example.com:9090'],
+    ['external_ui_download_url', 'externalUiDownloadUrl', 'https://example.com/ui.zip']
+  ])('restores %s and clears its value when the next link omits it', async (param, field, value) => {
+    const data = createFormData();
+    data.init();
+    const params = new URLSearchParams({ config: 'ss://test@example.com:443', [param]: value });
+    data.populateFormFromUrl(new URL(`https://sublink.example/clash?${params}`));
+    expect(data.enableClashUI).toBe(true);
+    expect(data[field]).toBe(value);
+    await data.submitForm();
+    expect(new URL(data.generatedLinks.clash).searchParams.get(param)).toBe(value);
+
+    data.populateFormFromUrl(new URL('https://sublink.example/clash?enable_clash_ui=false'));
+    expect(data.enableClashUI).toBe(false);
+    expect(data[field]).toBe('');
+  });
+
+  it('honors an explicit false Clash API setting even when a controller is present', async () => {
+    const data = createFormData();
+    data.init();
+    const params = new URLSearchParams({
+      config: 'ss://test@example.com:443', enable_clash_ui: 'false', external_controller: '127.0.0.1:9090'
+    });
+    data.populateFormFromUrl(new URL(`https://sublink.example/clash?${params}`));
+    expect(data.enableClashUI).toBe(false);
+    expect(data.externalController).toBe('127.0.0.1:9090');
+    await data.submitForm();
+    for (const url of Object.values(data.generatedLinks)) {
+      const query = new URL(url).searchParams;
+      expect(query.has('enable_clash_ui')).toBe(false);
+      expect(query.has('external_controller')).toBe(false);
+    }
+  });
+});
+
+describe('base config validation', () => {
+  it.each(['clash', 'singbox', 'surge'])('requires an object for %s', (type) => {
+    const data = createFormData();
+    data.configType = type;
+    for (const content of ['[]', '42', 'null', '"config"', '{broken']) {
+      data.configEditor = content;
+      data.validateBaseConfig();
+      expect(data.configValidationState).toBe('error');
+    }
+    data.configEditor = { clash: 'mode: rule', singbox: '{}', surge: '[General]\nloglevel = notify' }[type];
+    data.validateBaseConfig();
+    expect(data.configValidationState).toBe('success');
   });
 });

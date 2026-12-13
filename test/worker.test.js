@@ -38,7 +38,7 @@ describe('Worker', () => {
 
     it('GET /singbox ignores a Clash base config ID', async () => {
         const kv = new MemoryKVAdapter();
-        await kv.put('clash_test', JSON.stringify({
+        await kv.put('cfg:clash_test', JSON.stringify({
             'proxy-groups': [{ name: 'Custom', type: 'select', proxies: ['DIRECT'] }]
         }));
         const app = createTestApp({ kv });
@@ -135,7 +135,7 @@ proxy-groups:
     });
 
     it('GET /shorten-v2 returns short code', async () => {
-        const url = 'http://example.com';
+        const url = 'http://example.com/singbox?config=test';
         const kvMock = {
             put: vi.fn(async () => {}),
             get: vi.fn(async () => null),
@@ -146,7 +146,7 @@ proxy-groups:
         expect(res.status).toBe(200);
         const text = await res.text();
         expect(text).toBeTruthy();
-        expect(kvMock.put).toHaveBeenCalled();
+        expect(kvMock.put).toHaveBeenCalledExactlyOnceWith(`sl:${text}`, '?config=test', undefined);
     });
 
     // Long subscription URLs overflow the request line (414), so the UI posts them.
@@ -165,7 +165,7 @@ proxy-groups:
         });
         expect(res.status).toBe(200);
         expect(await res.text()).toBe('mycode');
-        expect(kvMock.put.mock.calls[0][1]).toBe(longQuery);
+        expect(kvMock.put).toHaveBeenCalledExactlyOnceWith('sl:mycode', longQuery, undefined);
     });
 
     it('POST /shorten-v2 rejects a missing, malformed, or non-string shortCode body', async () => {
