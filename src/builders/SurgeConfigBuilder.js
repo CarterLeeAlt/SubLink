@@ -1,13 +1,14 @@
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { groupProxiesByCountry } from '../utils.js';
-import { SURGE_CONFIG, SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL, generateRules, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { SURGE_CONFIG, SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL, generateRules, getDomainRuleBatches, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
 
 export class SurgeConfigBuilder extends BaseConfigBuilder {
-    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect = true) {
+    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect = false) {
         const resolvedBaseConfig = baseConfig ?? SURGE_CONFIG;
         super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
+        this.config['proxy-groups'] ||= [];
         this.selectedRules = selectedRules;
         this.customRules = customRules;
         this.subscriptionUrl = null;
@@ -253,7 +254,6 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
 
     addAutoSelectGroup(proxyList) {
         if (!this.includeAutoSelect) return;
-        this.config['proxy-groups'] = this.config['proxy-groups'] || [];
         const name = this.t('outboundNames.Auto Select');
         if (this.hasProxyGroup(name)) return;
         this.config['proxy-groups'].push(
@@ -374,6 +374,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
 
     formatConfig() {
         const rules = generateRules(this.selectedRules, this.customRules);
+        const getOutbound = rule => rule.outbound === 'DIRECT' ? 'DIRECT' : this.t(`outboundNames.${rule.outbound}`);
         let finalConfig = [];
 
         if (this.subscriptionUrl) {
@@ -430,42 +431,42 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
 
                 // Surge supports SRC-IP (single IP). Best-effort: downgrade /32 CIDR to SRC-IP.
                 if (typeof safeValue === 'string' && safeValue.endsWith('/32')) {
-                    finalConfig.push(`SRC-IP,${safeValue.slice(0, -3)},${this.t('outboundNames.' + rule.outbound)}`);
+                    finalConfig.push(`SRC-IP,${safeValue.slice(0, -3)},${getOutbound(rule)}`);
                 } else if (typeof safeValue === 'string' && !safeValue.includes('/')) {
-                    finalConfig.push(`SRC-IP,${safeValue},${this.t('outboundNames.' + rule.outbound)}`);
+                    finalConfig.push(`SRC-IP,${safeValue},${getOutbound(rule)}`);
                 } else if (typeof safeValue === 'string' && safeValue.includes('/')) {
                     finalConfig.push(`# SRC-IP-CIDR not supported by Surge, skipped: ${safeValue}`);
                 }
             });
         });
 
-        rules.filter(rule => !!rule.domain_suffix).map(rule => {
-            rule.domain_suffix.forEach(suffix => {
-                finalConfig.push(`DOMAIN-SUFFIX,${suffix},${this.t('outboundNames.' + rule.outbound)}`);
+        const domainMatchers = [
+            ['domain', 'DOMAIN'],
+            ['domain_suffix', 'DOMAIN-SUFFIX'],
+            ['domain_keyword', 'DOMAIN-KEYWORD']
+        ];
+        for (const batch of getDomainRuleBatches(rules)) {
+            for (const [field, type] of domainMatchers) {
+                batch.filter(rule => rule[field]?.length).forEach(rule => {
+                    rule[field].forEach(value => finalConfig.push(`${type},${value},${getOutbound(rule)}`));
+                });
+            }
+            batch.filter(rule => rule.site_rules[0]).forEach(rule => {
+                rule.site_rules.forEach(site => {
+                    finalConfig.push(`RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}${site}.conf,${getOutbound(rule)}`);
+                });
             });
-        });
-
-        rules.filter(rule => !!rule.domain_keyword).map(rule => {
-            rule.domain_keyword.forEach(keyword => {
-                finalConfig.push(`DOMAIN-KEYWORD,${keyword},${this.t('outboundNames.' + rule.outbound)}`);
-            });
-        });
-
-        rules.filter(rule => rule.site_rules[0] !== '').map(rule => {
-            rule.site_rules.forEach(site => {
-                finalConfig.push(`RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}${site}.conf,${this.t('outboundNames.' + rule.outbound)}`);
-            });
-        });
+        }
 
         rules.filter(rule => rule.ip_rules[0] !== '').map(rule => {
             rule.ip_rules.forEach(ip => {
-                finalConfig.push(`RULE-SET,${SURGE_IP_RULE_SET_BASEURL}${ip}.txt,${this.t('outboundNames.' + rule.outbound)},no-resolve`);
+                finalConfig.push(`RULE-SET,${SURGE_IP_RULE_SET_BASEURL}${ip}.txt,${getOutbound(rule)},no-resolve`);
             });
         });
 
         rules.filter(rule => !!rule.ip_cidr).map(rule => {
             rule.ip_cidr.forEach(cidr => {
-                finalConfig.push(`IP-CIDR,${cidr},${this.t('outboundNames.' + rule.outbound)},no-resolve`);
+                finalConfig.push(`IP-CIDR,${cidr},${getOutbound(rule)},no-resolve`);
             });
         });
 

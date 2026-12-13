@@ -9,7 +9,8 @@ describe('Issue #366 - avoid empty Auto Select groups', () => {
             [],
             null,
             'zh-CN',
-            'SFI/1.14.0 (20; sing-box 1.13.0; language zh_CN)'
+            'SFI/1.14.0 (20; sing-box 1.13.0; language zh_CN)',
+            false, false, null, null, '1.12', true
         );
 
         await builder.build();

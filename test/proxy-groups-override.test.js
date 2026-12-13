@@ -220,7 +220,7 @@ FINAL,DIRECT
         });
 
         it('SingboxConfigBuilder should add groups from Sing-Box input (converted format)', async () => {
-            const builder = new SingboxConfigBuilder(singboxInput, 'minimal', [], null, 'zh-CN', 'test-agent');
+            const builder = new SingboxConfigBuilder(singboxInput, 'minimal', [], null, 'zh-CN', 'test-agent', false, false, null, null, '1.12', true);
             const config = await builder.build();
 
             // The proxy-groups from input are in Clash format, which the SingBox builder
@@ -284,7 +284,7 @@ proxy-groups:
     url: http://custom.test/204
     interval: 600
 `;
-            const builder = new ClashConfigBuilder(inputWithDuplicateName, 'minimal', [], null, 'zh-CN', 'test-agent');
+            const builder = new ClashConfigBuilder(inputWithDuplicateName, 'minimal', [], null, 'zh-CN', 'test-agent', false, false, null, null, true);
             const yamlText = await builder.build();
             const config = yaml.load(yamlText);
 
@@ -377,7 +377,7 @@ proxy-groups:
                 ]
             });
 
-            const builder = new SingboxConfigBuilder(singboxInput, 'minimal', [], null, 'zh-CN', 'test-agent');
+            const builder = new SingboxConfigBuilder(singboxInput, 'minimal', [], null, 'zh-CN', 'test-agent', false, false, null, null, '1.12', true);
             const config = await builder.build();
 
             // Verify proxy node exists

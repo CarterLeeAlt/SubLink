@@ -4,6 +4,13 @@
  */
 
 import { META_RULES_RELEASE_BASE_URL } from './ruleUrls.js';
+import { SYSTEM_DIRECT_DOMAINS } from './rules.js';
+
+const DOMESTIC_DOH = ['https://223.5.5.5/dns-query#DIRECT', 'https://223.6.6.6/dns-query#DIRECT'];
+const SYSTEM_DIRECT_CLASH_PATTERNS = [
+	...SYSTEM_DIRECT_DOMAINS.domain,
+	...SYSTEM_DIRECT_DOMAINS.domain_suffix.map(suffix => `+.${suffix}`)
+];
 
 export const CLASH_CONFIG = {
 	'port': 7890,
@@ -54,14 +61,10 @@ export const CLASH_CONFIG = {
 			'+.in-addr.arpa',
 			'+.ip6.arpa',
 		
-			// Windows / Apple check
-			'+.msftconnecttest.com',
-			'+.msftncsi.com',
-			'captive.apple.com',
+			...SYSTEM_DIRECT_CLASH_PATTERNS,
 		
 			// China-friendly time sync
 			'time.*.apple.com',
-			'time-ios.apple.com',
 			'time1.cloud.tencent.com',
 			'ntp.aliyun.com'
 		],
@@ -74,17 +77,12 @@ export const CLASH_CONFIG = {
 		],
 		// Resolves the proxy nodes' own hostnames. Domestic resolvers answer
 		// fastest and keep node bootstrap independent from foreign reachability.
-		'proxy-server-nameserver': [
-			'https://223.5.5.5/dns-query',
-			'https://223.6.6.6/dns-query'
-		],
+		'proxy-server-nameserver': [...DOMESTIC_DOH],
 		'nameserver-policy': {
+			[[...SYSTEM_DIRECT_CLASH_PATTERNS, 'time.*.apple.com'].join(',')]: [...DOMESTIC_DOH],
 			// Domestic and private names resolve domestically, so CDN geolocation
 			// and fake-ip exemptions keep working.
-			'geosite:cn,private': [
-				'https://223.5.5.5/dns-query',
-				'https://223.6.6.6/dns-query'
-			],
+			'geosite:cn,private': [...DOMESTIC_DOH],
 			// Known-foreign names resolve abroad, which keeps their answers clean.
 			'geosite:geolocation-!cn': [
 				'https://1.1.1.1/dns-query',
@@ -93,10 +91,7 @@ export const CLASH_CONFIG = {
 		},
 		// DIRECT traffic would otherwise fall back to `nameserver` and resolve
 		// domestic sites through a foreign resolver, yielding wrong CDN nodes.
-		'direct-nameserver': [
-			'https://223.5.5.5/dns-query',
-			'https://223.6.6.6/dns-query'
-		],
+		'direct-nameserver': [...DOMESTIC_DOH],
 		'direct-nameserver-follow-policy': true
 	},
 	'proxies': [],

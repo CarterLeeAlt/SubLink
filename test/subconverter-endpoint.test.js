@@ -104,14 +104,14 @@ describe('GET /subconverter', () => {
         expect(text).toContain('ruleset=LAN,[]SRC-IP-CIDR,192.168.1.13/32');
     });
 
-    it('generates correct proxy group structure', async () => {
+    it('generates proxy groups without Auto Select by default', async () => {
         const app = createTestApp();
         const res = await app.request('http://localhost/subconverter?selectedRules=minimal');
         const text = await res.text();
 
-        // Node Select and Auto Select groups
-        expect(text).toMatch(/custom_proxy_group=.*节点选择.*select/);
-        expect(text).toMatch(/custom_proxy_group=.*自动选择.*url-test/);
+        const nodeSelect = text.split('\n').find(line => line.startsWith('custom_proxy_group=🚀 节点选择`'));
+        expect(nodeSelect).toBe('custom_proxy_group=🚀 节点选择`select`.*`[]DIRECT');
+        expect(text).not.toContain('自动选择');
 
         // Fall Back group
         expect(text).toMatch(/custom_proxy_group=.*漏网之鱼.*select/);
@@ -166,6 +166,16 @@ describe('GET /subconverter', () => {
         expect(nodeSelectLine).not.toContain('自动选择');
     });
 
+    it('adds the Auto Select group and its Node Select reference when opted in', async () => {
+        const app = createTestApp();
+        const res = await app.request('http://localhost/subconverter?selectedRules=minimal&include_auto_select=true');
+        const text = await res.text();
+
+        expect(res.status).toBe(200);
+        expect(text).toMatch(/custom_proxy_group=⚡ 自动选择`url-test`/);
+        expect(text).toMatch(/custom_proxy_group=🚀 节点选择`select`\[\]⚡ 自动选择/);
+    });
+
     it('orders domain rules before IP rules', async () => {
         const app = createTestApp();
         const rules = JSON.stringify(['Google']);
@@ -182,7 +192,7 @@ describe('GET /subconverter', () => {
 
     it('supports lang parameter for i18n', async () => {
         const app = createTestApp();
-        const res = await app.request('http://localhost/subconverter?selectedRules=minimal&lang=en');
+        const res = await app.request('http://localhost/subconverter?selectedRules=minimal&lang=en&include_auto_select=true');
         const text = await res.text();
 
         // English translations

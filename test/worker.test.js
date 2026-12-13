@@ -90,6 +90,27 @@ describe('Worker', () => {
         expect(text).toContain('proxies:');
     });
 
+    it.each(['/clash', '/singbox', '/surge'])('GET %s enables Auto Select only with include_auto_select=true', async (path) => {
+        const app = createTestApp();
+        const config = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#HK-Node';
+        const url = `http://localhost${path}?lang=en&config=${encodeURIComponent(config)}`;
+
+        for (const query of ['', '&include_auto_select=false', '&include_auto_select=1']) {
+            const res = await app.request(url + query);
+            expect(res.status).toBe(200);
+            const text = await res.text();
+            expect(text).toContain('Node Select');
+            expect(text).not.toContain('Auto Select');
+            expect(text).not.toContain('Manual Switch');
+        }
+
+        const enabled = await app.request(`${url}&include_auto_select=true`);
+        expect(enabled.status).toBe(200);
+        const text = await enabled.text();
+        expect(text).toContain('⚡ Auto Select');
+        expect(text).not.toContain('Manual Switch');
+    });
+
     it('GET /clash rejects empty url-test proxy groups with a diagnostic error', async () => {
         const app = createTestApp();
         const config = `

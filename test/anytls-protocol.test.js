@@ -206,7 +206,7 @@ it('keeps detour chains when a duplicate tag survives filtering and skips untagg
     const config = await new SingboxConfigBuilder(input, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
     expect(config.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['SHARED', 'CHAINED']);
 
-    const untagged = await new SingboxConfigBuilder('vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=a.com', [], [], null, 'en-US', 'test', false, true, undefined, undefined, '1.14').build();
+    const untagged = await new SingboxConfigBuilder('vless://11111111-2222-3333-4444-555555555555@1.2.3.4:443?security=tls&sni=a.com', [], [], null, 'en-US', 'test', false, true, undefined, undefined, '1.14', true).build();
     expect(untagged.outbounds.filter(o => o.server)).toEqual([]);
     const nodeSelect = untagged.outbounds.find(o => o.type === 'selector');
     expect(nodeSelect.outbounds).not.toContain('⚡ Auto Select');

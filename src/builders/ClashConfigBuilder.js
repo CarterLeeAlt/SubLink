@@ -115,7 +115,7 @@ function toClashXhttpOpts({ type, extra, ...options }) {
 }
 
 export class ClashConfigBuilder extends BaseConfigBuilder {
-    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = true) {
+    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = false) {
         if (!baseConfig) {
             baseConfig = CLASH_CONFIG;
         }
@@ -435,23 +435,23 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         this.config['proxy-groups'] = this.config['proxy-groups'] || [];
         const nodeName = this.t('outboundNames.Node Select');
         if (this.hasProxyGroup(nodeName)) return;
-        const list = buildNodeSelectMembers({
-            proxyList,
-            translator: this.t,
-            groupByCountry: this.groupByCountry,
-            manualGroupName: this.manualGroupName,
-            countryGroupNames: this.countryGroupNames,
-            includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
-        });
 
-        const group = {
-            type: "select",
-            name: nodeName,
-            proxies: list
-        };
-
-        // Add 'use' field if we have proxy-providers
         const providerNames = this.getAllProviderNames();
+        const includeAutoSelect = this.shouldIncludeAutoSelectGroup(proxyList);
+        const providerOnly = providerNames.length > 0 && uniqueNames(proxyList).length === 0;
+        const group = { type: 'select', name: nodeName };
+
+        // Static members precede provider nodes, so DIRECT would become the default.
+        if (!providerOnly || this.groupByCountry || includeAutoSelect) {
+            group.proxies = buildNodeSelectMembers({
+                proxyList,
+                translator: this.t,
+                groupByCountry: this.groupByCountry,
+                manualGroupName: this.manualGroupName,
+                countryGroupNames: this.countryGroupNames,
+                includeAutoSelect
+            });
+        }
         if (providerNames.length > 0) {
             group.use = providerNames;
         }

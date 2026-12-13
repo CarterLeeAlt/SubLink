@@ -5,7 +5,7 @@ import { generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/ind
 import { InvalidConfigError } from '../services/errors.js';
 
 export class BaseConfigBuilder {
-    constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = true) {
+    constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = false) {
         this.inputString = inputString;
         this.config = deepCopy(baseConfig);
         this.customRules = [];

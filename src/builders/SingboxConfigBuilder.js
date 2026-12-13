@@ -1,5 +1,5 @@
 
-import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
+import { SING_BOX_CONFIG, generateRuleSets, generateRules, getDomainRuleBatches, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -83,7 +83,7 @@ function isDirectDnsServer(server, outbounds = []) {
 }
 
 export class SingboxConfigBuilder extends BaseConfigBuilder {
-    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = true) {
+    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = false) {
         const resolvedBaseConfig = baseConfig ?? SING_BOX_CONFIG;
         super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
 
@@ -617,6 +617,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     }
 
     buildRouteTarget(rule) {
+        if (rule?.outbound === 'DIRECT') {
+            return { outbound: 'DIRECT' };
+        }
         if (REJECT_ACTION_RULES.has(rule?.outbound) || rule?.outbound === 'REJECT') {
             return { action: 'reject' };
         }
@@ -723,25 +726,28 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }, rule));
         });
 
-        rules.filter(rule => hasMatchValues(rule.domain_suffix) || hasMatchValues(rule.domain_keyword)).map(rule => {
-            const entry = {
-                ...this.buildRouteTarget(rule)
-            };
+        for (const batch of getDomainRuleBatches(rules)) {
+            batch.filter(rule => hasMatchValues(rule.domain)).forEach(rule => {
+                this.config.route.rules.push(attachProtocolIfNeeded({
+                    domain: rule.domain,
+                    ...this.buildRouteTarget(rule)
+                }, rule));
+            });
 
-            if (hasMatchValues(rule.domain_suffix)) entry.domain_suffix = rule.domain_suffix;
-            if (hasMatchValues(rule.domain_keyword)) entry.domain_keyword = rule.domain_keyword;
+            batch.filter(rule => hasMatchValues(rule.domain_suffix) || hasMatchValues(rule.domain_keyword)).forEach(rule => {
+                const entry = this.buildRouteTarget(rule);
+                if (hasMatchValues(rule.domain_suffix)) entry.domain_suffix = rule.domain_suffix;
+                if (hasMatchValues(rule.domain_keyword)) entry.domain_keyword = rule.domain_keyword;
+                this.config.route.rules.push(attachProtocolIfNeeded(entry, rule));
+            });
 
-            this.config.route.rules.push(attachProtocolIfNeeded(entry, rule));
-        });
-
-        rules.filter(rule => !!rule.site_rules[0]).map(rule => {
-            this.config.route.rules.push(attachProtocolIfNeeded({
-                rule_set: [
-                    ...(rule.site_rules.length > 0 && rule.site_rules[0] !== '' ? rule.site_rules : []),
-                ],
-                ...this.buildRouteTarget(rule)
-            }, rule));
-        });
+            batch.filter(rule => rule.site_rules[0]).forEach(rule => {
+                this.config.route.rules.push(attachProtocolIfNeeded({
+                    rule_set: [...rule.site_rules],
+                    ...this.buildRouteTarget(rule)
+                }, rule));
+            });
+        }
 
         rules.filter(rule => !!rule.ip_rules[0]).map(rule => {
             this.config.route.rules.push(attachProtocolIfNeeded({

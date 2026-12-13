@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
 import { SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11 } from '../src/config/singboxConfig.js';
 import { generateRuleSets } from '../src/config/ruleGenerators.js';
+import { CONNECTIVITY_CHECK_DOMAINS } from '../src/config/rules.js';
 import { SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL } from '../src/config/ruleUrls.js';
 
 const sampleInput = JSON.stringify({
@@ -35,14 +36,24 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
         const config = await buildConfig(version, baseConfig);
         const policyRules = version === '1.11' ? config.dns.rules.slice(1) : config.dns.rules;
 
-        expect(policyRules.slice(0, 4)).toEqual([
+        expect(policyRules.slice(0, -1)).toEqual([
             {
                 clash_mode: 'direct',
                 query_type: ['A', 'AAAA', 'CNAME'],
                 server: 'dns_direct'
             },
             {
-                rule_set: ['geolocation-cn', 'cn'],
+                rule_set: ['geolocation-cn', 'cn', 'private'],
+                query_type: ['A', 'AAAA', 'CNAME'],
+                server: 'dns_direct'
+            },
+            {
+                domain: CONNECTIVITY_CHECK_DOMAINS.domain,
+                query_type: ['A', 'AAAA', 'CNAME'],
+                server: 'dns_direct'
+            },
+            {
+                domain_suffix: CONNECTIVITY_CHECK_DOMAINS.domain_suffix,
                 query_type: ['A', 'AAAA', 'CNAME'],
                 server: 'dns_direct'
             },
@@ -56,10 +67,9 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
                 server: 'dns_proxy'
             }
         ]);
-        expect(policyRules).toHaveLength(5);
         expect(config.dns.servers.find(server => server.tag === 'dns_proxy').detour).toBe('🚀 节点选择');
         expect(config.dns.final).toBe('dns_direct');
-        expect(policyRules[4]).toEqual(version === '1.11' ? {
+        expect(policyRules.at(-1)).toEqual(version === '1.11' ? {
             query_type: ['A', 'AAAA', 'CNAME'], invert: true, server: 'dns_direct', disable_cache: true
         } : {
             query_type: ['A', 'AAAA', 'CNAME'], invert: true, action: 'predefined', rcode: 'REFUSED'
@@ -97,8 +107,8 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
         }
     });
 
-    it('includes every required DNS rule set without Location:CN selected', async () => {
-        const config = await buildConfig(version, baseConfig, ['Private']);
+    it('includes every required DNS rule set without Location:CN or Private selected', async () => {
+        const config = await buildConfig(version, baseConfig, ['Google']);
         const availableTags = config.route.rule_set.map(ruleSet => ruleSet.tag);
         const referencedTags = config.dns.rules.flatMap(rule => {
             if (Array.isArray(rule.rule_set)) return rule.rule_set;
@@ -109,6 +119,7 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
             ...referencedTags,
             'geolocation-cn',
             'cn',
+            'private',
             'geolocation-!cn'
         ]));
         expect(new Set(availableTags).size).toBe(availableTags.length);
@@ -116,12 +127,12 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
 
     it('deduplicates DNS dependencies also referenced by custom rules without Location:CN', async () => {
         const config = await buildConfig(version, baseConfig, ['Private'], [
-            { name: 'CustomCN', site: 'cn,geolocation-cn,cn', ip: 'private,cn,cn' },
+            { name: 'CustomCN', site: 'cn,geolocation-cn,cn,private', ip: 'private,cn,cn' },
             { name: 'OtherCN', site: ['geolocation-cn', 'cn'], ip: ['cn'] }
         ]);
         const tags = config.route.rule_set.map(ruleSet => ruleSet.tag);
 
-        expect(tags).toEqual(['geolocation-cn', 'cn', 'geolocation-!cn', 'private-ip', 'cn-ip']);
+        expect(tags).toEqual(['private', 'geolocation-cn', 'cn', 'geolocation-!cn', 'private-ip', 'cn-ip']);
         expect(config.route.rules).toContainEqual({
             rule_set: ['geolocation-cn', 'cn'],
             outbound: 'OtherCN'
@@ -239,7 +250,7 @@ describe('sing-box rule-set collection', () => {
         const { site_rule_sets, ip_rule_sets } = generateRuleSets(['Google'], customRules);
 
         expect(site_rule_sets.map(rule => rule.tag)).toEqual([
-            'google', 'geolocation-cn', 'cn', 'geolocation-!cn', 'custom-site', 'second-site'
+            'google', 'geolocation-cn', 'cn', 'private', 'geolocation-!cn', 'custom-site', 'second-site'
         ]);
         expect(ip_rule_sets.map(rule => rule.tag)).toEqual(['google-ip', 'custom-net-ip', 'second-net-ip']);
         expect(site_rule_sets.map(rule => rule.url)).toEqual(site_rule_sets.map(rule => `${SITE_RULE_SET_BASE_URL}${rule.tag}.srs`));
@@ -258,7 +269,7 @@ describe('sing-box rule-set collection', () => {
             ip: [...unsafeIds, 'safe-net']
         }]);
 
-        expect(site_rule_sets.map(rule => rule.tag)).toEqual(['geolocation-cn', 'cn', 'geolocation-!cn', 'safe-site.example']);
+        expect(site_rule_sets.map(rule => rule.tag)).toEqual(['private', 'geolocation-cn', 'cn', 'geolocation-!cn', 'safe-site.example']);
         expect(ip_rule_sets.map(rule => rule.tag)).toEqual(['private-ip', 'safe-net-ip']);
     });
 });

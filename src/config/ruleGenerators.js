@@ -3,8 +3,15 @@
  * Functions for generating rules and rule sets
  */
 
-import { UNIFIED_RULES, PREDEFINED_RULE_SETS } from './rules.js';
+import { UNIFIED_RULES, PREDEFINED_RULE_SETS, SYSTEM_DIRECT_DOMAINS } from './rules.js';
 import { SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL, CLASH_SITE_RULE_SET_BASE_URL, CLASH_IP_RULE_SET_BASE_URL } from './ruleUrls.js';
+
+const SYSTEM_DIRECT_RULE = {
+	site_rules: [],
+	ip_rules: [],
+	...SYSTEM_DIRECT_DOMAINS,
+	outbound: 'DIRECT'
+};
 
 function toStringArray(value) {
 	if (Array.isArray(value)) {
@@ -56,6 +63,7 @@ export function generateRules(selectedRules = [], customRules = []) {
 			rules.push({
 				site_rules: rule.site_rules,
 				ip_rules: rule.ip_rules,
+				domain: rule?.domain,
 				domain_suffix: rule?.domain_suffix,
 				ip_cidr: rule?.ip_cidr,
 				outbound: rule.name
@@ -63,11 +71,13 @@ export function generateRules(selectedRules = [], customRules = []) {
 		}
 	});
 
-	customRules.reverse();
-	customRules.forEach((rule) => {
+	rules.unshift(SYSTEM_DIRECT_RULE);
+
+	[...customRules].reverse().forEach((rule) => {
 		rules.unshift({
 			site_rules: sanitizeRuleIds(rule.site),
 			ip_rules: sanitizeRuleIds(rule.ip),
+			domain: toStringArray(rule.domain),
 			domain_suffix: toStringArray(rule.domain_suffix),
 			domain_keyword: toStringArray(rule.domain_keyword),
 			ip_cidr: toStringArray(rule.ip_cidr),
@@ -78,6 +88,12 @@ export function generateRules(selectedRules = [], customRules = []) {
 	});
 
 	return rules;
+}
+
+export function getDomainRuleBatches(rules) {
+	// Keep overrides ordered across matcher types and predefined inline domains ahead of rule sets.
+	const predefinedStart = rules.indexOf(SYSTEM_DIRECT_RULE) + 1;
+	return [...rules.slice(0, predefinedStart).map(rule => [rule]), rules.slice(predefinedStart)];
 }
 
 export function generateRuleSets(selectedRules = [], customRules = []) {
@@ -102,7 +118,7 @@ export function generateRuleSets(selectedRules = [], customRules = []) {
 	});
 
 	// DNS rules require these sets even when their routing rules are not selected.
-	['geolocation-cn', 'cn', 'geolocation-!cn'].forEach(rule => siteRuleSets.add(rule));
+	['geolocation-cn', 'cn', 'private', 'geolocation-!cn'].forEach(rule => siteRuleSets.add(rule));
 
 	if (customRules) {
 		customRules.forEach(rule => {

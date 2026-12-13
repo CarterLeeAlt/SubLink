@@ -101,7 +101,8 @@ hysteria2://11111251-af2b-49f4-aea4-56a8a8f7a391@demo1.de:8443?peer=demo1.de&ins
             null,
             'zh-CN',
             null,
-            false
+            false,
+            true
         );
 
         const result = await builder.build();

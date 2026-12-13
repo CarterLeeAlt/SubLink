@@ -75,9 +75,9 @@ describe('Auto Proxy Providers Detection', () => {
             expect(config['proxy-providers'][providerName].type).toBe('http');
             expect(config['proxy-providers'][providerName].path).toBe(`./proxy_providers/${providerName}.yaml`);
 
-            // proxy-groups should have 'use' field
             const nodeSelect = config['proxy-groups'].find(g => g.name === '🚀 节点选择');
-            expect(nodeSelect.use).toContain(providerName);
+            expect(config.proxies).toEqual([]);
+            expect(nodeSelect).toEqual({ name: '🚀 节点选择', type: 'select', use: [providerName] });
         });
 
         it('should parse and convert Sing-Box URL (incompatible format)', async () => {
@@ -129,7 +129,8 @@ describe('Auto Proxy Providers Detection', () => {
                 false,
                 null,
                 null,
-                version
+                version,
+                true
             );
             const config = await builder.build();
 
@@ -341,7 +342,8 @@ describe('Auto Proxy Providers Detection', () => {
                 [],
                 null,
                 'zh-CN',
-                'test-agent'
+                'test-agent',
+                false, false, null, null, '1.12', true
             );
 
             const config = await builder.build();
@@ -354,6 +356,25 @@ describe('Auto Proxy Providers Detection', () => {
     });
 
     describe('Config Merge Behaviors', () => {
+        it('merges explicit user members into a provider-only Node Select group', async () => {
+            const nodeSelectName = '🚀 节点选择';
+            const input = yaml.dump({
+                'proxy-providers': {
+                    remote: { type: 'http', url: 'https://example.com/remote.yaml', path: './remote.yaml' }
+                },
+                'proxy-groups': [
+                    { name: nodeSelectName, type: 'select', proxies: ['REJECT'], use: ['remote'] },
+                    { name: 'Provider Speed Test', type: 'url-test', use: ['remote'] }
+                ]
+            });
+            const config = yaml.load(await new ClashConfigBuilder(input, [], [], null, 'zh-CN').build());
+            const nodeSelect = config['proxy-groups'].find(group => group.name === nodeSelectName);
+            const speedTest = config['proxy-groups'].find(group => group.name === 'Provider Speed Test');
+
+            expect(nodeSelect).toEqual({ name: nodeSelectName, type: 'select', proxies: ['REJECT'], use: ['remote'] });
+            expect(speedTest).toEqual({ name: 'Provider Speed Test', type: 'url-test', use: ['remote'] });
+        });
+
         it('should not override user-defined Clash providers when auto providers exist', async () => {
             fetchSubscriptionWithFormat.mockResolvedValue({
                 content: mockClashYaml,

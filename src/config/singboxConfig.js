@@ -3,6 +3,16 @@
  * Base configuration template for Sing-box client
  */
 
+import { CONNECTIVITY_CHECK_DOMAINS } from './rules.js';
+
+const DIRECT_DNS_RULES = [
+	{ rule_set: ['geolocation-cn', 'cn', 'private'], query_type: ['A', 'AAAA', 'CNAME'], server: 'dns_direct' },
+	// Only connectivity checks need real IPs; NTP stays on Fake-IP so TUN
+	// restores the queried hostname instead of a CNAME target.
+	{ domain: [...CONNECTIVITY_CHECK_DOMAINS.domain], query_type: ['A', 'AAAA', 'CNAME'], server: 'dns_direct' },
+	{ domain_suffix: [...CONNECTIVITY_CHECK_DOMAINS.domain_suffix], query_type: ['A', 'AAAA', 'CNAME'], server: 'dns_direct' }
+];
+
 export const SING_BOX_CONFIG = {
 	dns: {
 		servers: [
@@ -42,15 +52,7 @@ export const SING_BOX_CONFIG = {
 				],
 				server: "dns_direct"
 			},
-			{
-				rule_set: ["geolocation-cn", "cn"],
-				query_type: [
-					"A",
-					"AAAA",
-					"CNAME"
-				],
-				server: "dns_direct"
-			},
+			...DIRECT_DNS_RULES,
 			// Unclassified domains need real IPs so private/custom CIDR routing can match.
 			{
 				rule_set: "geolocation-!cn",
@@ -75,7 +77,9 @@ export const SING_BOX_CONFIG = {
 				rcode: "REFUSED"
 			}
 		],
-		final: "dns_direct"
+		final: "dns_direct",
+		// Keep dns_resolver bootstrap/NTP lookups isolated from dns_fakeip in sing-box 1.12.
+		independent_cache: true
 	},
 	ntp: {
 		enabled: true,
@@ -150,15 +154,7 @@ export const SING_BOX_CONFIG_V1_11 = {
 				],
 				server: "dns_direct"
 			},
-			{
-				rule_set: ["geolocation-cn", "cn"],
-				query_type: [
-					"A",
-					"AAAA",
-					"CNAME"
-				],
-				server: "dns_direct"
-			},
+			...DIRECT_DNS_RULES,
 			// Unclassified domains need real IPs so private/custom CIDR routing can match.
 			{
 				rule_set: "geolocation-!cn",

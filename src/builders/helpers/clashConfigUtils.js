@@ -1,40 +1,34 @@
+import { getDomainRuleBatches } from '../../config/ruleGenerators.js';
+
 export function emitClashRules(rules = [], translator) {
     if (!translator) {
         throw new Error('emitClashRules requires a translator function');
     }
     const results = [];
+    const getOutbound = rule => rule.outbound === 'DIRECT' ? 'DIRECT' : translator(`outboundNames.${rule.outbound}`);
 
     rules
         .filter(rule => Array.isArray(rule.src_ip_cidr) && rule.src_ip_cidr.length > 0)
         .forEach(rule => {
             rule.src_ip_cidr.forEach(cidr => {
                 if (!cidr) return;
-                results.push(`SRC-IP-CIDR,${cidr},${translator('outboundNames.' + rule.outbound)}`);
-            });
-        });
-    rules
-        .filter(rule => Array.isArray(rule.domain_suffix) && rule.domain_suffix.length > 0)
-        .forEach(rule => {
-            rule.domain_suffix.forEach(suffix => {
-                results.push(`DOMAIN-SUFFIX,${suffix},${translator('outboundNames.' + rule.outbound)}`);
+                results.push(`SRC-IP-CIDR,${cidr},${getOutbound(rule)}`);
             });
         });
 
-    rules
-        .filter(rule => Array.isArray(rule.domain_keyword) && rule.domain_keyword.length > 0)
-        .forEach(rule => {
-            rule.domain_keyword.forEach(keyword => {
-                results.push(`DOMAIN-KEYWORD,${keyword},${translator('outboundNames.' + rule.outbound)}`);
+    const domainMatchers = [
+        ['domain', 'DOMAIN'],
+        ['domain_suffix', 'DOMAIN-SUFFIX'],
+        ['domain_keyword', 'DOMAIN-KEYWORD'],
+        ['site_rules', 'RULE-SET']
+    ];
+    for (const batch of getDomainRuleBatches(rules)) {
+        for (const [field, type] of domainMatchers) {
+            batch.filter(rule => Array.isArray(rule[field]) && rule[field][0]).forEach(rule => {
+                rule[field].forEach(value => results.push(`${type},${value},${getOutbound(rule)}`));
             });
-        });
-
-    rules
-        .filter(rule => Array.isArray(rule.site_rules) && rule.site_rules[0])
-        .forEach(rule => {
-            rule.site_rules.forEach(site => {
-                results.push(`RULE-SET,${site},${translator('outboundNames.' + rule.outbound)}`);
-            });
-        });
+        }
+    }
 
     // IP rule sets match on the resolved address, so without `no-resolve` the
     // client has to resolve the domain first and that lookup goes to whatever
@@ -44,7 +38,7 @@ export function emitClashRules(rules = [], translator) {
         .filter(rule => Array.isArray(rule.ip_rules) && rule.ip_rules[0])
         .forEach(rule => {
             rule.ip_rules.forEach(ip => {
-                const outbound = translator('outboundNames.' + rule.outbound);
+                const outbound = getOutbound(rule);
                 results.push(`RULE-SET,${ip}-ip,${outbound},no-resolve`);
             });
         });
@@ -53,7 +47,7 @@ export function emitClashRules(rules = [], translator) {
         .filter(rule => Array.isArray(rule.ip_cidr) && rule.ip_cidr.length > 0)
         .forEach(rule => {
             rule.ip_cidr.forEach(cidr => {
-                results.push(`IP-CIDR,${cidr},${translator('outboundNames.' + rule.outbound)},no-resolve`);
+                results.push(`IP-CIDR,${cidr},${getOutbound(rule)},no-resolve`);
             });
         });
 

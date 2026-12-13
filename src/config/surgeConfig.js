@@ -3,6 +3,8 @@
  * Base configuration template for Surge client
  */
 
+import { CONNECTIVITY_CHECK_DOMAINS } from './rules.js';
+
 export const SURGE_CONFIG = {
 	'general': {
 		'allow-wifi-access': false,
@@ -22,7 +24,24 @@ export const SURGE_CONFIG = {
 		'encrypted-dns-server': 'https://223.5.5.5/dns-query',
 		'exclude-simple-hostnames': true,
 		'read-etc-hosts': true,
-		'always-real-ip': '*.msftconnecttest.com, *.msftncsi.com, *.srv.nintendo.net, *.stun.playstation.net, xbox.*.microsoft.com, *.xboxlive.com, *.logon.battlenet.com.cn, *.logon.battle.net, stun.l.google.com, easy-login.10099.com.cn,*-update.xoyocdn.com, *.prod.cloud.netflix.com, appboot.netflix.com, *-appboot.netflix.com',
+		'always-real-ip': [...new Set([
+			// NTP relies on the VIF's fake IP mapping to match domain rules.
+			...CONNECTIVITY_CHECK_DOMAINS.domain,
+			// A wildcard subdomain does not match the suffix itself.
+			...CONNECTIVITY_CHECK_DOMAINS.domain_suffix.flatMap(suffix => [suffix, `*.${suffix}`]),
+			'*.srv.nintendo.net',
+			'*.stun.playstation.net',
+			'xbox.*.microsoft.com',
+			'*.xboxlive.com',
+			'*.logon.battlenet.com.cn',
+			'*.logon.battle.net',
+			'stun.l.google.com',
+			'easy-login.10099.com.cn',
+			'*-update.xoyocdn.com',
+			'*.prod.cloud.netflix.com',
+			'appboot.netflix.com',
+			'*-appboot.netflix.com'
+		])].join(', '),
 		'hijack-dns': '*:53',
 		'udp-policy-not-supported-behaviour': 'REJECT',
 		'hide-vpn-icon': false,

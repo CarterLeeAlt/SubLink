@@ -16,6 +16,7 @@ export {
 // Rules
 export {
 	CUSTOM_RULES,
+	SYSTEM_DIRECT_DOMAINS,
 	UNIFIED_RULES,
 	PREDEFINED_RULE_SETS,
 	DIRECT_DEFAULT_RULES,
@@ -30,6 +31,7 @@ export {
 export {
 	getOutbounds,
 	generateRules,
+	getDomainRuleBatches,
 	generateRuleSets,
 	generateClashRuleSets
 } from './ruleGenerators.js';

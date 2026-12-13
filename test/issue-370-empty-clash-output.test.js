@@ -68,7 +68,8 @@ describe('Issues #370/#373/#277 - remote subscription decode and empty Clash out
             [],
             null,
             'zh-CN',
-            'test-agent'
+            'test-agent',
+            false, false, null, null, true
         );
         const built = yaml.load(await builder.build());
 

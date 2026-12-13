@@ -5,6 +5,18 @@
 
 export const CUSTOM_RULES = [];
 
+export const CONNECTIVITY_CHECK_DOMAINS = {
+	domain: ['captive.apple.com'],
+	domain_suffix: ['msftconnecttest.com', 'msftncsi.com']
+};
+
+const SYSTEM_NTP_DOMAINS = ['time.apple.com', 'time-ios.apple.com', 'time.windows.com'];
+
+export const SYSTEM_DIRECT_DOMAINS = {
+	domain: [...CONNECTIVITY_CHECK_DOMAINS.domain, ...SYSTEM_NTP_DOMAINS],
+	domain_suffix: [...CONNECTIVITY_CHECK_DOMAINS.domain_suffix]
+};
+
 export const UNIFIED_RULES = [
 	{
 		name: 'Ad Block',
@@ -33,7 +45,7 @@ export const UNIFIED_RULES = [
 	},
 	{
 		name: 'Private',
-		site_rules: [],
+		site_rules: ['private'],
 		ip_rules: ['private']
 	},
 	{
