@@ -7,6 +7,7 @@ import { META_RULES_RELEASE_BASE_URL } from './ruleUrls.js';
 import { SYSTEM_DIRECT_DOMAINS } from './rules.js';
 
 const DOMESTIC_DOH = ['https://223.5.5.5/dns-query#DIRECT', 'https://223.6.6.6/dns-query#DIRECT'];
+const FOREIGN_DNS = ['tcp://1.1.1.1', 'tcp://8.8.8.8', 'https://9.9.9.9/dns-query'];
 const SYSTEM_DIRECT_CLASH_PATTERNS = [
 	...SYSTEM_DIRECT_DOMAINS.domain,
 	...SYSTEM_DIRECT_DOMAINS.domain_suffix.map(suffix => `+.${suffix}`)
@@ -71,10 +72,7 @@ export const CLASH_CONFIG = {
 		// Default resolver for every name the rules do not classify. It must stay
 		// outside mainland China: a domestic resolver here answers A/AAAA queries
 		// for unlisted domains, which is what DNS leak tests observe.
-		'nameserver': [
-			'https://1.1.1.1/dns-query',
-			'https://1.0.0.1/dns-query'
-		],
+		'nameserver': [...FOREIGN_DNS],
 		// Resolves the proxy nodes' own hostnames. Domestic resolvers answer
 		// fastest and keep node bootstrap independent from foreign reachability.
 		'proxy-server-nameserver': [...DOMESTIC_DOH],
@@ -84,10 +82,7 @@ export const CLASH_CONFIG = {
 			// and fake-ip exemptions keep working.
 			'geosite:cn,private': [...DOMESTIC_DOH],
 			// Known-foreign names resolve abroad, which keeps their answers clean.
-			'geosite:geolocation-!cn': [
-				'https://1.1.1.1/dns-query',
-				'https://1.0.0.1/dns-query'
-			]
+			'geosite:geolocation-!cn': [...FOREIGN_DNS]
 		},
 		// DIRECT traffic would otherwise fall back to `nameserver` and resolve
 		// domestic sites through a foreign resolver, yielding wrong CDN nodes.

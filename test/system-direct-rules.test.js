@@ -73,11 +73,13 @@ describe('system direct rules', () => {
             'time.*.apple.com', 'time1.cloud.tencent.com', 'ntp.aliyun.com'
         ]));
         expect(new Set(filter).size).toBe(filter.length);
+        const foreignDns = ['tcp://1.1.1.1', 'tcp://8.8.8.8', 'https://9.9.9.9/dns-query'];
+        expect(config.dns.nameserver).toEqual(foreignDns);
         const policy = Object.entries(config.dns['nameserver-policy']);
         expect(policy).toEqual([
             [[...patterns, 'time.*.apple.com'].join(','), domesticDoH],
             ['geosite:cn,private', domesticDoH],
-            ['geosite:geolocation-!cn', ['https://1.1.1.1/dns-query', 'https://1.0.0.1/dns-query']]
+            ['geosite:geolocation-!cn', foreignDns]
         ]);
     });
 
