@@ -195,11 +195,9 @@ export function createApp(bindings = {}) {
             const rawSelectedRules = c.req.query('selectedRules');
             let selectedRules;
 
-            if (!rawSelectedRules) {
-                selectedRules = PREDEFINED_RULE_SETS.balanced;
-            } else if (Object.hasOwn(PREDEFINED_RULE_SETS, rawSelectedRules)) {
+            if (Object.hasOwn(PREDEFINED_RULE_SETS, rawSelectedRules)) {
                 selectedRules = PREDEFINED_RULE_SETS[rawSelectedRules];
-            } else {
+            } else if (rawSelectedRules) {
                 try {
                     const parsed = JSON.parse(rawSelectedRules);
                     if (Array.isArray(parsed)) {
@@ -362,7 +360,7 @@ export function createApp(bindings = {}) {
         }
     });
 
-    app.get('/favicon.ico', async (c) => {
+    const serveAsset = async (c) => {
         if (!runtime.assetFetcher) {
             return c.notFound();
         }
@@ -372,7 +370,10 @@ export function createApp(bindings = {}) {
             runtime.logger.warn('Asset fetch failed', error);
             return c.notFound();
         }
-    });
+    };
+    app.get('/favicon.ico', serveAsset);
+    app.get('/third-party-licenses.txt', serveAsset);
+    app.get('/assets/*', serveAsset);
 
     return app;
 }
@@ -399,7 +400,7 @@ function readBuilderOptions(c, params) {
 }
 
 export function parseSelectedRules(raw) {
-    if (!raw) return [];
+    if (raw == null || raw === '') return undefined;
 
     // 首先检查是否是预设名称 (minimal, balanced, comprehensive)
     // 这确保向后兼容主分支的 API 行为
@@ -407,24 +408,16 @@ export function parseSelectedRules(raw) {
         return PREDEFINED_RULE_SETS[raw];
     }
 
-    // 尝试解析为 JSON 数组
-    try {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
-    } catch {
-        // 解析失败，回退到 minimal 预设
-        console.warn(`Failed to parse selectedRules: ${raw}, falling back to minimal`);
-        return PREDEFINED_RULE_SETS.minimal;
-    }
+    return parseJsonArray(raw, PREDEFINED_RULE_SETS.minimal);
 }
 
-function parseJsonArray(raw) {
-    if (!raw) return [];
+function parseJsonArray(raw, fallback = []) {
+    if (!raw) return fallback;
     try {
         const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
+        return Array.isArray(parsed) ? parsed : fallback;
     } catch {
-        return [];
+        return fallback;
     }
 }
 

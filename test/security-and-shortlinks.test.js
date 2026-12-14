@@ -46,11 +46,14 @@ function createFormData(fetch) {
         setItem: vi.fn(),
         removeItem: vi.fn()
     };
-    const document = { querySelector: () => null };
     const alert = vi.fn();
-    const load = new Function('window', 'localStorage', 'document', 'setTimeout', 'fetch', 'alert', 'confirm',
-        `(${formLogicFn.toString()})(); return window.formData();`);
-    const data = load(window, storage, document, () => {}, fetch, alert, () => true);
+    vi.stubGlobal('window', window);
+    vi.stubGlobal('localStorage', storage);
+    vi.stubGlobal('alert', alert);
+    vi.stubGlobal('confirm', () => true);
+    if (fetch) vi.stubGlobal('fetch', fetch);
+    formLogicFn();
+    const data = window.formData();
     data.$watch = vi.fn();
     data.init();
     data.input = proxyUri;
@@ -478,7 +481,7 @@ describe('Short link form', () => {
         expect(data.customShortCode).toBe('');
         data.customShortCode = customCode;
         await data.submitForm();
-        const firstUrl = data.generatedLinks.xray;
+        const firstUrl = data.generatedLinks.singbox;
         await Promise.all([data.shortenLinks(), data.shortenLinks()]);
 
         expect(fetch).toHaveBeenCalledTimes(1);

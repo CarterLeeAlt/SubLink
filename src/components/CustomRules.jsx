@@ -7,7 +7,7 @@ export const CustomRules = (props) => {
     const { t } = props;
 
     return (
-        <div x-data="customRulesData()" class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-6">
+        <div x-data="customRulesData()" {...{'x-on:restore-custom-rules.window': 'restoreRules($event.detail.rules)'}} class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-6">
             <div class="flex items-center justify-between mb-4">
                 <h3 class="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
                     <i class="fas fa-stream text-gray-400"></i>
@@ -20,15 +20,15 @@ export const CustomRules = (props) => {
 
                 <div class="flex bg-gray-100 dark:bg-gray-700 rounded-lg p-1">
                     <button
-                        type="button" x-on:click="mode = 'form'"
+                        type="button" x-on:click="setMode('form')" x-bind:disabled="Boolean(jsonError)"
                     x-bind:class="{'bg-white dark:bg-gray-600 text-primary-600 dark:text-primary-400 shadow-sm': mode === 'form', 'text-gray-500 dark:text-gray-400': mode !== 'form'}"
-                    class="px-4 py-2 rounded-md text-sm font-medium transition-all duration-200 flex items-center gap-2"
+                    class="px-4 py-2 rounded-md text-sm font-medium transition-all duration-200 flex items-center gap-2 disabled:opacity-50"
           >
                     <i class="fas fa-list"></i>
                     {t('customRulesForm')}
                 </button>
                 <button
-                    type="button" x-on:click="mode = 'json'"
+                    type="button" x-on:click="setMode('json')"
                 x-bind:class="{'bg-white dark:bg-gray-600 text-primary-600 dark:text-primary-400 shadow-sm': mode === 'json', 'text-gray-500 dark:text-gray-400': mode !== 'json'}"
                 class="px-4 py-2 rounded-md text-sm font-medium transition-all duration-200 flex items-center gap-2"
           >
@@ -62,11 +62,7 @@ export const CustomRules = (props) => {
           {...{
             'x-transition:enter': 'transition ease-out duration-300',
             'x-transition:enter-start': 'opacity-0 -translate-y-2 scale-95',
-            'x-transition:enter-end': 'opacity-100 translate-y-0 scale-100',
-            'x-transition:leave': 'transition ease-in duration-200',
-            'x-transition:leave-start': 'opacity-100 translate-y-0 scale-100',
-            'x-transition:leave-end': 'opacity-0 translate-y-2 scale-95',
-            'x-on:custom-rules-clear.window': 'show = false'
+            'x-transition:enter-end': 'opacity-100 translate-y-0 scale-100'
           }}
         >
             <div class="flex justify-between items-center mb-4 pb-3 border-b border-gray-200 dark:border-gray-700">
@@ -76,7 +72,7 @@ export const CustomRules = (props) => {
                 </h3>
                 <button
                   type="button"
-                  x-on:click="show = false; setTimeout(() => removeRule(index), 200)"
+                  x-on:click="removeRule(index)"
                   class="text-red-500 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 transition-colors p-1 rounded hover:bg-red-50 dark:hover:bg-red-900/20"
                 >
                 <i class="fas fa-trash-alt"></i>
@@ -242,105 +238,6 @@ export const CustomRules = (props) => {
         />
       </div>
 
-    {/* Hidden input to store the final JSON for form submission */ }
-    <input type="hidden" name="customRules" x-bind:value="JSON.stringify(rules)" />
-
-        <script dangerouslySetInnerHTML={{
-            __html: `
-        function customRulesData() {
-          return {
-            mode: 'form',
-            rules: [],
-            jsonContent: '[]',
-            jsonError: null,
-            jsonValid: false,
-            
-            init() {
-              // Watch for changes in rules to update JSON content
-              this.$watch('rules', (value) => {
-                if (this.mode === 'form') {
-                  this.jsonContent = JSON.stringify(value, null, 2);
-                }
-              });
-
-              // Watch for changes in JSON content to update rules
-              this.$watch('jsonContent', (value) => {
-                if (this.mode === 'json') {
-                  try {
-                    const parsed = JSON.parse(value);
-                    if (Array.isArray(parsed)) {
-                      this.rules = parsed;
-                      this.jsonError = null;
-                      this.jsonValid = true;
-                      setTimeout(() => this.jsonValid = false, 3000);
-                    } else {
-                      this.jsonError = '${t('mustBeArray')}';
-                    }
-                  } catch (e) {
-                    this.jsonError = e.message;
-                  }
-                }
-              });
-
-              // Listen for custom event to restore rules from URL parsing
-              window.addEventListener('restore-custom-rules', (event) => {
-                if (event.detail && Array.isArray(event.detail.rules)) {
-                  this.rules = event.detail.rules;
-                  this.jsonContent = JSON.stringify(event.detail.rules, null, 2);
-                  this.mode = 'json'; // Switch to JSON mode to show imported rules
-                }
-              });
-            },
-            
-            addRule() {
-              this.rules.push({
-                name: '',
-                domain_suffix: '',
-                domain_keyword: '',
-                src_ip_cidr: '',
-                ip_cidr: '',
-                protocol: '',
-                site: '',
-                ip: '',
-                outbound: '' // Will be set to name by default in backend or needs explicit field? 
-                             // In original logic, outbound name IS the rule name for custom rules.
-              });
-            },
-            
-            removeRule(index) {
-              this.rules.splice(index, 1);
-            },
-            
-            clearAll() {
-              if (!confirm('${t('confirmClearAllRules')}')) {
-                return;
-              }
-              
-              this.$dispatch('custom-rules-clear');
-              setTimeout(() => {
-                this.rules = [];
-                this.jsonContent = '[]';
-              }, 200);
-            },
-            
-            validateJson() {
-              try {
-                const parsed = JSON.parse(this.jsonContent);
-                if (Array.isArray(parsed)) {
-                  this.rules = parsed;
-                  this.jsonError = null;
-                  this.jsonValid = true;
-                  setTimeout(() => this.jsonValid = false, 3000);
-                } else {
-                  this.jsonError = '${t('mustBeArray')}';
-                }
-              } catch (e) {
-                this.jsonError = e.message;
-              }
-            }
-          }
-        }
-      `}} />
     </div>
   );
 };

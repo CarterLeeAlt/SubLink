@@ -34,19 +34,12 @@ describe('selectedRules backward compatibility', () => {
         expect(result).toEqual(['Google', 'Youtube', 'Github']);
     });
 
-    it('should return empty array for empty string', () => {
-        const result = parseSelectedRules('');
-        expect(result).toEqual([]);
+    it.each(['', undefined, null])('leaves absent selection %s for the builder default', (raw) => {
+        expect(parseSelectedRules(raw)).toBeUndefined();
     });
 
-    it('should return empty array for undefined', () => {
-        const result = parseSelectedRules(undefined);
-        expect(result).toEqual([]);
-    });
-
-    it('should return empty array for null', () => {
-        const result = parseSelectedRules(null);
-        expect(result).toEqual([]);
+    it('keeps an explicitly empty selection', () => {
+        expect(parseSelectedRules('[]')).toEqual([]);
     });
 
     it('should fallback to minimal for invalid JSON', () => {
@@ -59,9 +52,9 @@ describe('selectedRules backward compatibility', () => {
         expect(result).toEqual(PREDEFINED_RULE_SETS.minimal);
     });
 
-    it('should return empty array if JSON is not an array', () => {
+    it('should fallback to minimal if JSON is not an array', () => {
         const jsonObject = JSON.stringify({ rule: 'value' });
         const result = parseSelectedRules(jsonObject);
-        expect(result).toEqual([]);
+        expect(result).toEqual(PREDEFINED_RULE_SETS.minimal);
     });
 });

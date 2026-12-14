@@ -1,73 +1,51 @@
-export const formLogicFn = (t) => {
+import { parseSurgeConfigInput } from '../utils/surgeConfigParser.js';
+import { tryDecodeBase64 } from '../utils.js';
+
+const SHORT_SUBSCRIPTION_PATH = /^\/[bcxs]\/[a-zA-Z0-9_-]+$/;
+const FULL_SUBSCRIPTION_PATH = /^\/(singbox|clash|xray|surge)$/;
+
+function readJsonArray(value, fallback) {
+    if (!value) return fallback;
+    try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) ? parsed : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+function isPlainStructuredConfig(input) {
+    if (/^[\t ]*\[[\t ]*(Proxy|General)[\t ]*\][\t ]*(?:(?:;|\/\/).*)?\r?$/mi.test(input)) {
+        return true;
+    }
+
+    const content = input.trim();
+    if (content.startsWith('{')) {
+        try {
+            const config = JSON.parse(content);
+            if (config && typeof config === 'object' &&
+                ['outbounds', 'inbounds', 'route'].some(key => Object.hasOwn(config, key))) return true;
+        } catch { }
+    }
+
+    try {
+        const config = window.jsyaml?.load(content);
+        return !!config && typeof config === 'object' &&
+            (Object.hasOwn(config, 'proxies') || Object.hasOwn(config, 'proxy-providers'));
+    } catch {
+        return false;
+    }
+}
+
+function isStructuredConfig(input) {
+    if (!input || typeof input !== 'string') return false;
+    if (isPlainStructuredConfig(input)) return true;
+    const decoded = tryDecodeBase64(input);
+    return decoded ? isPlainStructuredConfig(decoded) : false;
+}
+
+export const formLogicFn = () => {
     window.formData = function () {
-        // Inline parseSurgeConfigInput to make it available in toString()
-        const parseSurgeValue = (rawValue = '') => {
-            const trimmed = rawValue.trim();
-            if (trimmed === '') return '';
-            const unquoted = trimmed.replace(/^"(.*)"$/, '$1');
-            const lower = unquoted.toLowerCase();
-            if (lower === 'true') return true;
-            if (lower === 'false') return false;
-            if (/^-?\d+(\.\d+)?$/.test(unquoted)) return Number(unquoted);
-            return unquoted;
-        };
-
-        const convertSurgeIniToJson = (content) => {
-            const lines = content.split(/\r?\n/);
-            const config = {};
-            let currentSection = null;
-            const ensureObject = (key) => {
-                if (!config[key]) config[key] = {};
-                return config[key];
-            };
-            const ensureArray = (key) => {
-                if (!config[key]) config[key] = [];
-                return config[key];
-            };
-            for (const rawLine of lines) {
-                const line = rawLine.trim();
-                if (!line || line.startsWith(';') || line.startsWith('#')) continue;
-                const sectionMatch = line.match(/^\[(.+)]$/);
-                if (sectionMatch) {
-                    currentSection = sectionMatch[1].trim();
-                    continue;
-                }
-                if (!currentSection) continue;
-                const sectionName = currentSection.toLowerCase();
-                if (sectionName === 'general' || sectionName === 'replica') {
-                    const equalsIndex = line.indexOf('=');
-                    if (equalsIndex === -1) continue;
-                    const key = line.slice(0, equalsIndex).trim();
-                    const value = line.slice(equalsIndex + 1).trim();
-                    if (!key) continue;
-                    const target = ensureObject(sectionName);
-                    target[key] = parseSurgeValue(value);
-                } else if (sectionName === 'proxy') {
-                    ensureArray('proxies').push(line);
-                } else if (sectionName === 'proxy group') {
-                    ensureArray('proxy-groups').push(line);
-                } else if (sectionName === 'rule') {
-                    ensureArray('rules').push(line);
-                } else {
-                    ensureArray(sectionName).push(line);
-                }
-            }
-            if (!config.general && !config.replica && !config.proxies && !config['proxy-groups']) {
-                throw new Error('Unable to parse Surge INI content');
-            }
-            return config;
-        };
-
-        const parseSurgeConfigInput = (content) => {
-            const trimmed = content.trim();
-            if (!trimmed) throw new Error('Config content is empty');
-            try {
-                return { configObject: JSON.parse(trimmed), convertedFromIni: false };
-            } catch {
-                const converted = convertSurgeIniToJson(content);
-                return { configObject: converted, convertedFromIni: true };
-            }
-        };
 
         const requireConfigObject = (config) => {
             if (!config || typeof config !== 'object' || Object.getPrototypeOf(config) !== Object.prototype) {
@@ -88,7 +66,9 @@ export const formLogicFn = (t) => {
                 ua: false          // User Agent
             },
             selectedRules: [],
-            selectedPredefinedRule: 'balanced',
+            selectedPredefinedRule: 'minimal',
+            customRules: [],
+            customRulesValid: true,
             subconverterCopied: false,
             groupByCountry: false,
             includeAutoSelect: false,
@@ -112,7 +92,14 @@ export const formLogicFn = (t) => {
             shortening: false,
             customShortCode: '',
             parsingUrl: false,
+            populatedInput: null,
             parseDebounceTimer: null,
+            pendingParsePromise: null,
+            pendingParseText: null,
+            parseRequestSeq: 0,
+            submitRequestSeq: 0,
+            shortenRequestSeq: 0,
+            configSaveRequestSeq: 0,
             // These will be populated from window.APP_TRANSLATIONS
             processingText: '',
             convertText: '',
@@ -160,6 +147,10 @@ export const formLogicFn = (t) => {
 
                 // Initialize rules
                 this.applyPredefinedRule();
+                this.$el?.addEventListener('custom-rules-changed', ({ detail }) => {
+                    this.customRules = detail.rules;
+                    this.customRulesValid = detail.valid;
+                });
 
                 // Watchers to save state
                 this.$watch('input', val => {
@@ -175,10 +166,12 @@ export const formLogicFn = (t) => {
                 this.$watch('customUA', val => localStorage.setItem('userAgent', val));
                 this.$watch('configEditor', val => {
                     localStorage.setItem('configEditor', val);
+                    this.cancelPendingConfigSave();
                     this.resetConfigValidation();
                 });
                 this.$watch('configType', val => {
                     localStorage.setItem('configType', val);
+                    this.cancelPendingConfigSave();
                     this.resetConfigValidation();
                 });
                 this.$watch('accordionSections', val => localStorage.setItem('accordionSections', JSON.stringify(val)), { deep: true });
@@ -193,12 +186,13 @@ export const formLogicFn = (t) => {
 
                 // PREDEFINED_RULE_SETS will be injected globally
                 const rules = window.PREDEFINED_RULE_SETS;
-                if (rules && rules[this.selectedPredefinedRule]) {
-                    this.selectedRules = rules[this.selectedPredefinedRule];
+                if (rules && Object.hasOwn(rules, this.selectedPredefinedRule)) {
+                    this.selectedRules = [...rules[this.selectedPredefinedRule]];
                 }
             },
 
             getSubconverterUrl() {
+                if (!this.customRulesValid) return '';
                 const origin = window.location.origin;
                 const params = new URLSearchParams();
 
@@ -209,14 +203,9 @@ export const formLogicFn = (t) => {
                     params.append('selectedRules', JSON.stringify(this.selectedRules));
                 }
 
-                // Include customRules when available (best-effort; may make URL long)
-                try {
-                    const customRulesInput = document.querySelector('input[name="customRules"]');
-                    const customRules = customRulesInput && customRulesInput.value ? JSON.parse(customRulesInput.value) : [];
-                    if (Array.isArray(customRules) && customRules.length > 0) {
-                        params.append('customRules', JSON.stringify(customRules));
-                    }
-                } catch { }
+                if (this.customRules.length > 0) {
+                    params.append('customRules', JSON.stringify(this.customRules));
+                }
 
                 if (this.includeAutoSelect) {
                     params.append('include_auto_select', 'true');
@@ -226,18 +215,13 @@ export const formLogicFn = (t) => {
                     params.append('group_by_country', 'true');
                 }
 
-                // Include lang parameter so subconverter gets correct group names
-                const appLang = window.APP_LANG || 'zh-CN';
-                if (appLang !== 'zh-CN') {
-                    params.append('lang', appLang);
-                }
-
-                const queryString = params.toString();
-                return origin + '/subconverter' + (queryString ? '?' + queryString : '');
+                params.append('lang', window.APP_LANG || 'zh-CN');
+                return `${origin}/subconverter?${params}`;
             },
 
             copySubconverterUrl() {
                 const url = this.getSubconverterUrl();
+                if (!url) return;
                 navigator.clipboard.writeText(url).then(() => {
                     this.subconverterCopied = true;
                     setTimeout(() => this.subconverterCopied = false, 2000);
@@ -269,6 +253,8 @@ export const formLogicFn = (t) => {
                 }
 
                 this.savingConfig = true;
+                const requestSeq = ++this.configSaveRequestSeq;
+                const isCurrent = () => requestSeq === this.configSaveRequestSeq;
                 try {
                     const response = await fetch('/config', {
                         method: 'POST',
@@ -280,7 +266,9 @@ export const formLogicFn = (t) => {
                             content: payloadContent
                         })
                     });
+                    if (!isCurrent()) return;
                     const responseText = await response.text();
+                    if (!isCurrent()) return;
                     if (!response.ok) {
                         throw new Error(responseText || response.statusText || 'Request failed');
                     }
@@ -294,11 +282,12 @@ export const formLogicFn = (t) => {
                     const successMessage = window.APP_TRANSLATIONS.saveConfigSuccess || 'Configuration saved successfully!';
                     alert(`${successMessage}\nID: ${configId}`);
                 } catch (error) {
+                    if (!isCurrent()) return;
                     console.error('Failed to save base config:', error);
                     const errorPrefix = this.configSaveFailedText || window.APP_TRANSLATIONS.configSaveFailed || 'Failed to save configuration';
                     alert(`${errorPrefix}: ${error?.message || 'Unknown error'}`);
                 } finally {
-                    this.savingConfig = false;
+                    if (requestSeq === this.configSaveRequestSeq) this.savingConfig = false;
                 }
             },
 
@@ -337,6 +326,7 @@ export const formLogicFn = (t) => {
 
             clearBaseConfig() {
                 if (confirm(window.APP_TRANSLATIONS.confirmClearConfig)) {
+                    this.cancelPendingConfigSave();
                     this.configEditor = '';
                     localStorage.removeItem('configEditor');
                     this.currentConfigId = '';
@@ -346,11 +336,34 @@ export const formLogicFn = (t) => {
 
             clearAll() {
                 if (confirm(window.APP_TRANSLATIONS.confirmClearAll)) {
+                    this.cancelPendingParse();
+                    this.resetLinkResults();
                     this.input = '';
-                    this.generatedLinks = null;
-                    this.shortenedLinks = null;
                     this.customShortCode = '';
                 }
+            },
+
+            cancelPendingConfigSave() {
+                this.configSaveRequestSeq++;
+                this.savingConfig = false;
+            },
+
+            cancelPendingParse() {
+                this.parseRequestSeq++;
+                this.submitRequestSeq++;
+                clearTimeout(this.parseDebounceTimer);
+                this.parseDebounceTimer = null;
+                this.pendingParsePromise = null;
+                this.pendingParseText = null;
+                this.parsingUrl = false;
+                this.loading = false;
+            },
+
+            resetLinkResults() {
+                this.shortenRequestSeq++;
+                this.generatedLinks = null;
+                this.shortenedLinks = null;
+                this.shortening = false;
             },
 
             updateConfigIdInUrl(configId) {
@@ -364,20 +377,46 @@ export const formLogicFn = (t) => {
             },
 
             async submitForm() {
-                this.loading = true;
-                this.shortenedLinks = null; // Reset shortened links when generating new links
-                try {
-                    // Get custom rules from the child component via the hidden input
-                    const customRulesInput = document.querySelector('input[name="customRules"]');
-                    const customRules = customRulesInput && customRulesInput.value ? JSON.parse(customRulesInput.value) : [];
+                if (!this.customRulesValid) {
+                    alert(window.APP_TRANSLATIONS.customRulesInvalid);
+                    return;
+                }
 
+                const submitSeq = ++this.submitRequestSeq;
+                const isCurrentSubmit = () => submitSeq === this.submitRequestSeq;
+                const trimmedInput = (this.input || '').trim();
+                if (this.isSubscriptionUrl(trimmedInput)) {
+                    clearTimeout(this.parseDebounceTimer);
+                    this.parseDebounceTimer = null;
+                    this.loading = true;
+                    try {
+                        const pending = this.pendingParsePromise && this.pendingParseText === trimmedInput
+                            ? this.pendingParsePromise
+                            : this.tryParseSubscriptionUrl(trimmedInput);
+                        const status = await pending;
+                        if (!isCurrentSubmit() || status === 'stale') return;
+                        if (status !== 'populated' || !this.input.trim()) {
+                            alert(window.APP_TRANSLATIONS.errorGeneratingLinks);
+                            return;
+                        }
+                    } finally {
+                        if (isCurrentSubmit()) this.loading = false;
+                    }
+                } else {
+                    this.cancelPendingParse();
+                }
+
+                this.resetLinkResults();
+                this.loading = true;
+                try {
                     // Construct URLs
                     const origin = window.location.origin;
                     const params = new URLSearchParams();
                     params.append('config', this.input);
                     params.append('ua', this.customUA);
                     params.append('selectedRules', JSON.stringify(this.selectedRules));
-                    params.append('customRules', JSON.stringify(customRules));
+                    params.append('customRules', JSON.stringify(this.customRules));
+                    params.append('lang', window.APP_LANG || 'zh-CN');
 
                     if (this.groupByCountry) params.append('group_by_country', 'true');
                     if (this.includeAutoSelect) params.append('include_auto_select', 'true');
@@ -387,17 +426,14 @@ export const formLogicFn = (t) => {
                         if (this.externalUiDownloadUrl) params.append('external_ui_download_url', this.externalUiDownloadUrl);
                     }
 
-                    // Add configId if present in URL
-                    const urlParams = new URLSearchParams(window.location.search);
-                    const configId = this.currentConfigId || urlParams.get('configId');
-                    if (configId) {
-                        params.append('configId', configId);
+                    if (this.currentConfigId) {
+                        params.append('configId', this.currentConfigId);
                     }
 
                     const queryString = params.toString();
 
                     this.generatedLinks = {
-                        xray: origin + '/xray?' + queryString,
+                        ...(!isStructuredConfig(this.input) && { xray: origin + '/xray?' + queryString }),
                         singbox: origin + '/singbox?' + queryString,
                         clash: origin + '/clash?' + queryString,
                         surge: origin + '/surge?' + queryString
@@ -405,10 +441,7 @@ export const formLogicFn = (t) => {
 
                     // Scroll to results
                     setTimeout(() => {
-                        const resultsDiv = document.querySelector('.mt-12');
-                        if (resultsDiv) {
-                            resultsDiv.scrollIntoView({ behavior: 'smooth' });
-                        }
+                        this.$el?.querySelector('#subscription-results')?.scrollIntoView({ behavior: 'smooth' });
                     }, 100);
 
                 } catch (error) {
@@ -431,40 +464,50 @@ export const formLogicFn = (t) => {
                 }
 
                 this.shortening = true;
+                const requestSeq = ++this.shortenRequestSeq;
+                const input = this.input;
+                const isCurrent = () => requestSeq === this.shortenRequestSeq && input === this.input;
                 try {
                     const origin = window.location.origin;
-                    const [url] = Object.values(this.generatedLinks);
+                    const url = this.generatedLinks.singbox;
+                    const supportsXray = Boolean(this.generatedLinks.xray);
                     const shortCode = this.customShortCode.trim();
                     const response = await fetch(`${origin}/shorten-v2`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(shortCode ? { url, shortCode } : { url })
                     });
+                    if (!isCurrent()) return;
                     const returnedCode = (await response.text()).trim();
+                    if (!isCurrent()) return;
                     if (!response.ok || !returnedCode) {
                         throw new Error(returnedCode || response.statusText || 'Missing short code');
                     }
 
                     this.shortenedLinks = {
-                        xray: `${origin}/x/${returnedCode}`,
+                        ...(supportsXray && { xray: `${origin}/x/${returnedCode}` }),
                         singbox: `${origin}/b/${returnedCode}`,
                         clash: `${origin}/c/${returnedCode}`,
                         surge: `${origin}/s/${returnedCode}`
                     };
                 } catch (error) {
+                    if (!isCurrent()) return;
                     console.error('Error shortening links:', error);
                     alert(`${window.APP_TRANSLATIONS.shortenFailed}: ${error.message}`);
                 } finally {
-                    this.shortening = false;
+                    if (requestSeq === this.shortenRequestSeq) this.shortening = false;
                 }
             },
 
             // Handle input change with debounce
             handleInputChange(val) {
-                // Clear previous timer
-                if (this.parseDebounceTimer) {
-                    clearTimeout(this.parseDebounceTimer);
+                if (this.populatedInput !== null && val === this.populatedInput) {
+                    this.populatedInput = null;
+                    return;
                 }
+                this.populatedInput = null;
+                this.cancelPendingParse();
+                this.resetLinkResults();
 
                 // If input is empty, don't try to parse
                 if (!val || !val.trim()) {
@@ -486,113 +529,98 @@ export const formLogicFn = (t) => {
 
                 try {
                     const url = new URL(text);
-                    // Check if it matches our short link pattern: /[bcxs]/[code]
-                    const pathMatch = url.pathname.match(/^\/([bcxs])\/([a-zA-Z0-9_-]+)$/);
-                    if (pathMatch) {
-                        return true;
-                    }
-
-                    // Check if it's a full subscription URL with query params
-                    const fullMatch = url.pathname.match(/^\/(singbox|clash|xray|surge)$/);
-                    if (fullMatch && url.search) {
-                        return true;
-                    }
-
-                    return false;
+                    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+                    return (url.origin === window.location.origin && SHORT_SUBSCRIPTION_PATH.test(url.pathname)) ||
+                        (FULL_SUBSCRIPTION_PATH.test(url.pathname) && Boolean(url.searchParams.get('config')));
                 } catch {
                     return false;
                 }
             },
 
             // Try to parse subscription URL
-            async tryParseSubscriptionUrl(text) {
-                if (!this.isSubscriptionUrl(text)) {
-                    return;
+            tryParseSubscriptionUrl(text) {
+                if (text !== this.input.trim() || !this.isSubscriptionUrl(text)) {
+                    return Promise.resolve('ignored');
                 }
 
                 this.parsingUrl = true;
-                try {
-                    let urlToParse;
-
+                const requestSeq = ++this.parseRequestSeq;
+                const isCurrent = () => requestSeq === this.parseRequestSeq && text === this.input.trim();
+                const promise = (async () => {
                     try {
-                        urlToParse = new URL(text);
-                    } catch {
-                        return;
-                    }
+                        let urlToParse = new URL(text);
 
-                    // Check if it's a short link
-                    const shortMatch = urlToParse.pathname.match(/^\/([bcxs])\/([a-zA-Z0-9_-]+)$/);
+                        if (SHORT_SUBSCRIPTION_PATH.test(urlToParse.pathname)) {
+                            // It's a short link, resolve it first
+                            const response = await fetch(`/resolve?url=${encodeURIComponent(text)}`);
+                            if (!isCurrent()) return 'stale';
+                            if (!response.ok) {
+                                console.warn('Failed to resolve short URL');
+                                return 'failed';
+                            }
 
-                    if (shortMatch) {
-                        // It's a short link, resolve it first
-                        const response = await fetch(`/resolve?url=${encodeURIComponent(text)}`);
-                        if (!response.ok) {
-                            console.warn('Failed to resolve short URL');
-                            return;
+                            const data = await response.json();
+                            if (!isCurrent()) return 'stale';
+                            if (!data.originalUrl) {
+                                console.warn('No original URL returned');
+                                return 'failed';
+                            }
+
+                            urlToParse = new URL(data.originalUrl);
                         }
 
-                        const data = await response.json();
-                        if (!data.originalUrl) {
-                            console.warn('No original URL returned');
-                            return;
+                        // Now parse the full URL and populate form
+                        this.populateFormFromUrl(urlToParse);
+
+                        // Show a success message
+                        const message = window.APP_TRANSLATIONS?.urlParsedSuccess || '已成功解析订阅链接配置';
+                        console.log(message);
+                        return 'populated';
+
+                    } catch (error) {
+                        if (isCurrent()) console.error('Error parsing subscription URL:', error);
+                        return isCurrent() ? 'failed' : 'stale';
+                    } finally {
+                        if (requestSeq === this.parseRequestSeq) {
+                            this.parsingUrl = false;
+                            this.pendingParsePromise = null;
+                            this.pendingParseText = null;
                         }
-
-                        urlToParse = new URL(data.originalUrl);
                     }
-
-                    // Now parse the full URL and populate form
-                    this.populateFormFromUrl(urlToParse);
-
-                    // Show a success message
-                    const message = window.APP_TRANSLATIONS?.urlParsedSuccess || '已成功解析订阅链接配置';
-                    console.log(message);
-
-                } catch (error) {
-                    console.error('Error parsing subscription URL:', error);
-                } finally {
-                    this.parsingUrl = false;
-                }
+                })();
+                this.pendingParsePromise = promise;
+                this.pendingParseText = text;
+                return promise;
             },
 
             // Populate form fields from parsed URL
             populateFormFromUrl(url) {
-                const params = new URLSearchParams(url.search);
+                this.cancelPendingConfigSave();
+                this.resetLinkResults();
+                this.customShortCode = '';
+                const params = url.searchParams;
 
                 // Extract config (the original subscription URLs)
                 const config = params.get('config');
-                if (config) {
+                if (config && config !== this.input) {
+                    this.populatedInput = config;
                     this.input = config;
                 }
 
-                // Extract selectedRules
-                const selectedRules = params.get('selectedRules');
+                const selection = params.get('selectedRules');
+                const selectedRules = readJsonArray(selection, null);
                 if (selectedRules) {
-                    try {
-                        const parsed = JSON.parse(selectedRules);
-                        if (Array.isArray(parsed)) {
-                            this.selectedRules = parsed;
-                            this.selectedPredefinedRule = 'custom';
-                        }
-                    } catch (e) {
-                        console.warn('Failed to parse selectedRules:', e);
-                    }
+                    this.selectedPredefinedRule = 'custom';
+                    this.selectedRules = selectedRules;
+                } else {
+                    this.selectedPredefinedRule = Object.hasOwn(window.PREDEFINED_RULE_SETS, selection) ? selection : 'minimal';
+                    this.applyPredefinedRule();
                 }
 
-                // Extract customRules
-                const customRules = params.get('customRules');
-                if (customRules) {
-                    try {
-                        const parsed = JSON.parse(customRules);
-                        if (Array.isArray(parsed) && parsed.length > 0) {
-                            // Dispatch custom event for CustomRules component to listen
-                            window.dispatchEvent(new CustomEvent('restore-custom-rules', {
-                                detail: { rules: parsed }
-                            }));
-                        }
-                    } catch (e) {
-                        console.warn('Failed to parse customRules:', e);
-                    }
-                }
+                const customRules = readJsonArray(params.get('customRules'), []);
+                this.customRules = customRules;
+                this.customRulesValid = true;
+                window.dispatchEvent(new CustomEvent('restore-custom-rules', { detail: { rules: customRules } }));
 
                 // Extract other parameters
                 this.groupByCountry = params.get('group_by_country') === 'true';
@@ -603,22 +631,16 @@ export const formLogicFn = (t) => {
                 this.enableClashUI = explicitClashUi === 'true' ||
                     (explicitClashUi === null && Boolean(this.externalController || this.externalUiDownloadUrl));
 
-                const ua = params.get('ua');
-                if (ua) {
-                    this.customUA = ua;
-                }
+                this.customUA = params.get('ua') || '';
+                this.configType = 'singbox';
+                this.configEditor = '';
+                this.resetConfigValidation();
+                this.currentConfigId = params.get('configId') || '';
+                this.updateConfigIdInUrl(this.currentConfigId || null);
 
-                const configId = params.get('configId');
-                if (configId) {
-                    this.currentConfigId = configId;
-                    this.updateConfigIdInUrl(configId);
-                }
-
-                // Expand advanced options if any advanced settings are present
-                if (selectedRules || customRules || this.groupByCountry || this.includeAutoSelect || this.enableClashUI ||
-                    ua || configId) {
-                    this.showAdvanced = true;
-                }
+                this.showAdvanced = this.selectedPredefinedRule !== 'minimal' || customRules.length > 0 ||
+                    this.groupByCountry || this.includeAutoSelect || this.enableClashUI ||
+                    Boolean(this.customUA || this.currentConfigId);
             }
         }
     }

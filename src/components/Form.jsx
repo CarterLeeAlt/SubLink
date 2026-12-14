@@ -4,7 +4,6 @@ import { PREDEFINED_RULE_SETS, UNIFIED_RULES } from '../config/index.js';
 import { CustomRules } from './CustomRules.jsx';
 import { TextareaWithActions } from './TextareaWithActions.jsx';
 import { ValidatedTextarea } from './ValidatedTextarea.jsx';
-import { formLogicFn } from './formLogic.js';
 
 const LINK_FIELDS = [
   { key: 'xray', labelKey: 'xrayLink' },
@@ -12,6 +11,8 @@ const LINK_FIELDS = [
   { key: 'clash', labelKey: 'clashLink' },
   { key: 'surge', labelKey: 'surgeLink' }
 ];
+
+const scriptJson = (value) => JSON.stringify(value).replace(/</g, '\\u003c');
 
 export const Form = (props) => {
   const { t, lang } = props;
@@ -24,29 +25,32 @@ export const Form = (props) => {
     savingConfig: t('savingConfig'),
     configContentRequired: t('configContentRequired'),
     configSaveFailed: t('configSaveFailed'),
+    configValidationError: t('configValidationError'),
+    parserUnavailable: t('parserUnavailable'),
+    validYamlConfig: t('validYamlConfig'),
+    validJsonConfig: t('validJsonConfig'),
+    urlParsedSuccess: t('urlParsedSuccess'),
     confirmClearConfig: t('confirmClearConfig'),
     confirmClearAll: t('confirmClearAll'),
+    confirmClearAllRules: t('confirmClearAllRules'),
+    mustBeArray: t('mustBeArray'),
+    customRulesInvalid: t('customRulesInvalid'),
     errorGeneratingLinks: t('errorGeneratingLinks'),
     shortenLinks: t('shortenLinks'),
     shortening: t('shortening'),
     alreadyShortened: t('alreadyShortened'),
     shortenFailed: t('shortenFailed'),
-    customShortCode: t('customShortCode'),
-    optional: t('optional'),
-    customShortCodePlaceholder: t('customShortCodePlaceholder'),
     showFullLinks: t('showFullLinks')
   };
 
   const scriptContent = `
-    window.APP_TRANSLATIONS = ${JSON.stringify(translations)};
-    window.PREDEFINED_RULE_SETS = ${JSON.stringify(PREDEFINED_RULE_SETS)};
-    window.APP_LANG = ${JSON.stringify(lang || 'zh-CN')};
-    if (typeof __name === 'undefined') { var __name = function(fn) { return fn; }; }
-    (${formLogicFn.toString()})();
+    window.APP_TRANSLATIONS = ${scriptJson(translations)};
+    window.PREDEFINED_RULE_SETS = ${scriptJson(PREDEFINED_RULE_SETS)};
+    window.APP_LANG = ${scriptJson(lang || 'zh-CN')};
   `;
 
   return (
-    <div x-data="formData()" x-init="init()" class="max-w-4xl mx-auto">
+    <div x-data="formData()" class="max-w-4xl mx-auto">
       <form {...{'x-on:submit.prevent': 'submitForm'}} class="space-y-8">
 
       {/* Input Section */}
@@ -191,6 +195,7 @@ export const Form = (props) => {
                   <div class="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-primary-300 dark:peer-focus:ring-primary-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-primary-600"></div>
                 </div>
               </label>
+              <p class="text-sm text-gray-500 dark:text-gray-400">{t('enableClashUITip')}</p>
 
               <div
                 x-show="enableClashUI"
@@ -224,13 +229,15 @@ export const Form = (props) => {
     </h3>
     <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">{t('subconverterConfigDesc')}</p>
     <div class="px-4 py-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
-      <p class="font-mono text-sm text-gray-600 dark:text-gray-400 break-all" x-text="getSubconverterUrl()"></p>
+      <p class="font-mono text-sm text-gray-600 dark:text-gray-400 break-all" x-show="customRulesValid" x-text="getSubconverterUrl()"></p>
+      <p class="text-sm text-red-600 dark:text-red-400" x-show="!customRulesValid" role="status">{t('customRulesInvalid')}</p>
     </div>
     <div class="mt-3 flex justify-end">
       <button
         type="button"
         x-on:click="copySubconverterUrl()"
-        class="px-4 py-2 rounded-lg transition-colors font-medium text-sm flex items-center gap-2"
+        x-bind:disabled="!customRulesValid"
+        class="px-4 py-2 rounded-lg transition-colors font-medium text-sm flex items-center gap-2 disabled:opacity-50"
         x-bind:class="subconverterCopied ? 'bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400' : 'bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-600'"
       >
         <i class="fas" x-bind:class="subconverterCopied ? 'fa-check' : 'fa-copy'"></i>
@@ -342,7 +349,7 @@ class="px-6 py-3.5 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 bo
       </form>
 
   {/* Results Section */ }
-  <div x-cloak x-show="generatedLinks" x-data="{ copied: null }" {...{'x-transition:enter': 'transition ease-out duration-500', 'x-transition:enter-start': 'opacity-0 transform translate-y-8', 'x-transition:enter-end': 'opacity-100 transform translate-y-0'}} class="mt-12">
+  <div id="subscription-results" x-cloak x-show="generatedLinks" x-data="{ copied: null }" {...{'x-transition:enter': 'transition ease-out duration-500', 'x-transition:enter-start': 'opacity-0 transform translate-y-8', 'x-transition:enter-end': 'opacity-100 transform translate-y-0'}} class="mt-12">
     <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-6 mb-8 transition-all duration-300 hover:shadow-md">
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-6">
         <h2 class="text-xl font-bold text-gray-900 dark:text-white flex items-center gap-2">
@@ -354,8 +361,9 @@ class="px-6 py-3.5 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 bo
       </div>
 
       <div class="mt-6 space-y-4">
+        <p x-show="generatedLinks && !generatedLinks.xray" class="text-sm text-gray-500 dark:text-gray-400" role="status">{t('xrayStructuredConfigTip')}</p>
         {LINK_FIELDS.map((field) => (
-          <div class="relative group" key={field.key}>
+          <div class="relative group" key={field.key} x-show={`generatedLinks?.${field.key}`}>
             <label class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
               {t(field.labelKey)}
             </label>
@@ -369,7 +377,7 @@ class="px-6 py-3.5 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 bo
               />
               <button
                 type="button"
-                x-on:click={`navigator.clipboard.writeText((shortenedLinks || generatedLinks)?.${field.key}); copied = '${field.key}'; setTimeout(() => copied = null, 2000)`}
+                x-on:click={`copied = null; navigator.clipboard.writeText((shortenedLinks || generatedLinks).${field.key}).then(() => { copied = '${field.key}'; setTimeout(() => { if (copied === '${field.key}') copied = null }, 2000) }).catch(() => {})`}
                 class="px-4 py-2 bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 rounded-lg transition-colors duration-200 flex items-center justify-center gap-2"
                 x-bind:class={`{
                   'hover:bg-green-100 dark:hover:bg-green-900/30 hover:text-green-600 dark:hover:text-green-400': !shortenedLinks,
@@ -424,6 +432,7 @@ class="px-6 py-3.5 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 bo
   </div>
 
   <script dangerouslySetInnerHTML={{ __html: scriptContent }} />
+  <script src="/assets/form.min.js"></script>
     </div>
   );
 };

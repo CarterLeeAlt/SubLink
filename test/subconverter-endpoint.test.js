@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { createApp } from '../src/app/createApp.jsx';
 import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
-import { PREDEFINED_RULE_SETS } from '../src/config/index.js';
 
 const createTestApp = (overrides = {}) => {
     const runtime = {
@@ -29,22 +28,11 @@ describe('GET /subconverter', () => {
         expect(text).toContain('overwrite_original_rules=true');
     });
 
-    it('defaults to balanced preset when no selectedRules provided', async () => {
+    it('defaults to minimal when no selectedRules are provided', async () => {
         const app = createTestApp();
         const res = await app.request('http://localhost/subconverter');
         const text = await res.text();
-
-        // balanced preset includes Google, Youtube, AI Services, Telegram, etc.
-        PREDEFINED_RULE_SETS.balanced.forEach(ruleName => {
-            // Each selected rule should produce at least one ruleset line
-            // (either GEOSITE or GEOIP)
-            expect(text).toMatch(/ruleset=/);
-        });
-
-        // Check for specific rules from balanced set
-        expect(text).toContain('GEOSITE,google');
-        expect(text).toContain('GEOSITE,youtube');
-        expect(text).toContain('GEOIP,telegram');
+        expect(text).toBe(await (await app.request('http://localhost/subconverter?selectedRules=minimal')).text());
     });
 
     it('accepts minimal preset', async () => {
@@ -332,14 +320,5 @@ describe('GET /subconverter', () => {
             expect(text).toContain('must be a preset name');
         });
 
-        it('defaults to balanced when selectedRules is not provided', async () => {
-            const app = createTestApp();
-            const res = await app.request('http://localhost/subconverter');
-            expect(res.status).toBe(200);
-            const text = await res.text();
-            // balanced preset includes Google and Youtube
-            expect(text).toContain('GEOSITE,google');
-            expect(text).toContain('GEOSITE,youtube');
-        });
     });
 });

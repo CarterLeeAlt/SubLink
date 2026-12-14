@@ -11,9 +11,73 @@ services:
       CONFIG_TTL_SECONDS: 2592000
     depends_on:
       - redis
+    restart: unless-stopped
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    command:
+      - sh
+      - -eu
+      - -c
+      - |
+        if [ -f /data/dump.rdb ] && [ ! -f /data/appendonlydir/appendonly.aof.manifest ]; then
+          if [ "$$(id -u)" = "0" ]; then
+            find /data ! -user redis -exec chown redis:redis '{}' +
+            set -- setpriv --reuid=redis --regid=redis --clear-groups --
+          else
+            set --
+          fi
+          stop_temp_redis() {
+            $${1+"$$@"} redis-cli -s /tmp/redis-migrate.sock SHUTDOWN NOSAVE >/dev/null 2>&1 || true
+            pid="$$(cat /tmp/redis-migrate.pid 2>/dev/null || true)"
+            stop_tries=0
+            while [ -n "$$pid" ] && kill -0 "$$pid" 2>/dev/null; do
+              stop_tries=$$((stop_tries + 1))
+              if [ "$$stop_tries" -eq 50 ]; then kill -TERM "$$pid" 2>/dev/null || true; fi
+              if [ "$$stop_tries" -eq 80 ]; then kill -KILL "$$pid" 2>/dev/null || true; fi
+              [ "$$stop_tries" -ge 100 ] && break
+              sleep 0.1
+            done
+            rm -f /tmp/redis-migrate.sock /tmp/redis-migrate.pid
+          }
+          fail_migration() {
+            stop_temp_redis $${1+"$$@"}
+            rm -rf /data/appendonlydir
+            echo "Redis RDB-to-AOF migration failed; refusing to start with empty AOF" >&2
+            exit 1
+          }
+          rm -rf /data/appendonlydir /tmp/redis-migrate.sock /tmp/redis-migrate.pid
+          $${1+"$$@"} redis-server /usr/local/etc/redis/redis.conf --appendonly no --save "" --port 0 --unixsocket /tmp/redis-migrate.sock --unixsocketperm 700 --daemonize yes --pidfile /tmp/redis-migrate.pid
+          tries=0
+          until [ "$$($${1+"$$@"} redis-cli -s /tmp/redis-migrate.sock ping 2>/dev/null || true)" = "PONG" ]; do
+            tries=$$((tries + 1))
+            [ "$$tries" -ge 300 ] && fail_migration $${1+"$$@"}
+            sleep 0.1
+          done
+          if [ "$$($${1+"$$@"} redis-cli -e -s /tmp/redis-migrate.sock CONFIG SET appendonly yes 2>/dev/null || true)" != "OK" ]; then
+            fail_migration $${1+"$$@"}
+          fi
+          while true; do
+            info="$$($${1+"$$@"} redis-cli -e -s /tmp/redis-migrate.sock INFO persistence 2>/dev/null | tr -d '\r')"
+            [ -n "$$info" ] || fail_migration $${1+"$$@"}
+            in_prog="$$(printf '%s\n' "$$info" | awk -F: '/^aof_rewrite_in_progress:/{print $$2}')"
+            status="$$(printf '%s\n' "$$info" | awk -F: '/^aof_last_bgrewrite_status:/{print $$2}')"
+            enabled="$$(printf '%s\n' "$$info" | awk -F: '/^aof_enabled:/{print $$2}')"
+            [ -n "$$in_prog" ] || fail_migration $${1+"$$@"}
+            [ "$$status" = "err" ] && fail_migration $${1+"$$@"}
+            if [ "$$in_prog" = "0" ]; then
+              [ "$$enabled" = "1" ] && [ "$$status" = "ok" ] && break
+              fail_migration $${1+"$$@"}
+            fi
+            sleep 0.1
+          done
+          stop_temp_redis $${1+"$$@"}
+          if [ ! -f /data/appendonlydir/appendonly.aof.manifest ]; then
+            rm -rf /data/appendonlydir
+            echo "Redis RDB-to-AOF migration failed; refusing to start with empty AOF" >&2
+            exit 1
+          fi
+        fi
+        exec docker-entrypoint.sh redis-server /usr/local/etc/redis/redis.conf
     volumes:
       - redis-data:/data
       - ./redis.conf:/usr/local/etc/redis/redis.conf:ro

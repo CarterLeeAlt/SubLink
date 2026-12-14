@@ -10,3 +10,8 @@ kv_namespaces = [
 
 [assets]
 directory = "./public"
+binding = "ASSETS"
+
+[build]
+command = "npm run build:assets"
+watch_dir = "./src"

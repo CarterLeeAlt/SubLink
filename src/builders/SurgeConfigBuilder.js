@@ -37,11 +37,10 @@ function buildSurgeGroupGraph(groups) {
 }
 
 export class SurgeConfigBuilder extends BaseConfigBuilder {
-    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect = false) {
+    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect = false) {
         const resolvedBaseConfig = baseConfig ?? SURGE_CONFIG;
-        super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
+        super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
         this.config['proxy-groups'] ||= [];
-        this.selectedRules = selectedRules;
         this.customRules = customRules;
         this.subscriptionUrl = null;
         this.countryGroupNames = [];

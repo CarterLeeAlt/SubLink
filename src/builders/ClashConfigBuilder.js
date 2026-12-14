@@ -128,12 +128,11 @@ function toClashXhttpOpts({ type, extra, ...options }) {
 export class ClashConfigBuilder extends BaseConfigBuilder {
     proxyDetourField = 'dialer-proxy';
 
-    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = false) {
+    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = false) {
         if (!baseConfig) {
             baseConfig = CLASH_CONFIG;
         }
-        super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
-        this.selectedRules = selectedRules;
+        super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
         this.strictInput = true;
         this.subscriptionTarget = 'mihomo';
         this.customRules = customRules;

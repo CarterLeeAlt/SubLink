@@ -48,6 +48,12 @@ if git rev-parse "$VERSION" >/dev/null 2>&1; then
   exit 1
 fi
 
+echo -e "${YELLOW}→ Running tests${NC}"
+npm test || {
+  echo -e "${RED}Error: Tests failed; release aborted${NC}"
+  exit 1
+}
+
 # Update package.json version (remove 'v' prefix for npm)
 NPM_VERSION=${VERSION#v}
 echo -e "${YELLOW}→ Updating package.json version to $NPM_VERSION${NC}"

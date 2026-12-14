@@ -1,17 +1,17 @@
 import { ProxyParser } from '../parsers/index.js';
 import { createStableProviderName, deepCopy, groupProxiesByCountry, tryDecodeBase64, tryDecodeSubscriptionLines } from '../utils.js';
 import { createTranslator } from '../i18n/index.js';
-import { generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
+import { generateRules, getOutbounds } from '../config/index.js';
 import { InvalidConfigError } from '../services/errors.js';
 import { addCycleFreeMembers, normalizeGroupName } from './helpers/groupNameUtils.js';
 
 export class BaseConfigBuilder {
-    constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = false) {
+    constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = false, selectedRules = undefined) {
         this.inputString = inputString;
         this.config = deepCopy(baseConfig);
         delete this.config?.__directOutbounds;
         this.customRules = [];
-        this.selectedRules = [];
+        this.selectedRules = selectedRules;
         this.t = createTranslator(lang);
         this.userAgent = userAgent;
         this.appliedOverrideKeys = new Set();
@@ -317,15 +317,7 @@ export class BaseConfigBuilder {
     }
 
     getOutboundsList() {
-        let outbounds;
-        if (typeof this.selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, this.selectedRules)) {
-            outbounds = getOutbounds(PREDEFINED_RULE_SETS[this.selectedRules]);
-        } else if (this.selectedRules && Object.keys(this.selectedRules).length > 0) {
-            outbounds = getOutbounds(this.selectedRules);
-        } else {
-            outbounds = getOutbounds(PREDEFINED_RULE_SETS.minimal);
-        }
-        return outbounds;
+        return getOutbounds(this.selectedRules);
     }
 
     getCustomRuleGroupNames() {

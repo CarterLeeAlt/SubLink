@@ -1,0 +1,429 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFile, stat } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
+import yaml from 'js-yaml';
+import { createApp } from '../src/app/createApp.jsx';
+import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
+import { Form } from '../src/components/Form.jsx';
+import { customRulesData } from '../src/components/customRulesLogic.js';
+import { formLogicFn } from '../src/components/formLogic.js';
+import { PREDEFINED_RULE_SETS } from '../src/config/rules.js';
+import { createTranslator, translations } from '../src/i18n/index.js';
+import { parseSurgeConfigInput } from '../src/utils/surgeConfigParser.js';
+
+const origin = 'https://sublink.example';
+const node = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test';
+const customRules = [{ name: 'Work', domain_suffix: 'work.example' }];
+const surgeIni = '[General] ; comment\nloglevel = notify // comment\n[Proxy]\nTest = direct ; comment';
+const t = createTranslator('en-US');
+const subscription = (params = {}) => new URL(`/clash?${new URLSearchParams({ config: node, ...params })}`, origin);
+
+function setupForm({ lang, path = '/' } = {}) {
+    const location = new URL(path, origin);
+    const window = Object.assign(new EventTarget(), {
+        location, PREDEFINED_RULE_SETS, APP_LANG: lang, APP_TRANSLATIONS: translations['en-US'], jsyaml: yaml,
+        history: { replaceState: vi.fn((_, __, url) => { location.href = new URL(url, location).href; }) }
+    });
+    vi.stubGlobal('window', window);
+    vi.stubGlobal('localStorage', { getItem: () => null });
+    vi.stubGlobal('alert', vi.fn());
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    vi.useFakeTimers();
+    const element = Object.assign(new EventTarget(), { querySelector: () => null });
+    formLogicFn();
+    const form = window.formData();
+    const watches = new Map();
+    Object.assign(form, { $el: element, $watch() {} });
+    form.init();
+    const editor = Object.assign(customRulesData(), {
+        $watch: (key, callback) => watches.set(key, callback),
+        $dispatch: (type, detail) => element.dispatchEvent(new CustomEvent(type, { detail }))
+    });
+    editor.init();
+    window.addEventListener('restore-custom-rules', event => editor.restoreRules(event.detail.rules));
+    return { form, editor, window, watches };
+}
+
+afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+});
+
+describe('rule selection and translations', () => {
+    it.each(['zh-CN', 'en-US', 'fa', 'ru'])('provides all translations in %s', (lang) => {
+        const keys = Object.keys(translations['zh-CN']).sort();
+        const outbounds = Object.keys(translations['zh-CN'].outboundNames).sort();
+        const messages = translations[lang];
+        expect(Object.keys(messages).sort()).toEqual(keys);
+        expect(Object.keys(messages.outboundNames).sort()).toEqual(outbounds);
+        expect(messages.enableClashUITip).toMatch(/Clash/);
+        expect(messages.enableClashUITip).toMatch(/SingBox/);
+        expect(messages.enableClashUITip).toMatch(/Dashboard/);
+        expect(messages.enableClashUITip).toMatch(/9090/);
+        expect(messages.externalControllerPlaceholder).toContain('0.0.0.0:9090');
+    });
+
+    it.each(['clash', 'singbox', 'surge', 'subconverter'])('distinguishes empty and omitted selections in /%s', async (route) => {
+        const app = createApp();
+        const request = async (selectedRules) => {
+            const params = new URLSearchParams({ config: node, customRules: JSON.stringify(customRules), lang: 'en-US' });
+            if (selectedRules !== undefined) params.set('selectedRules', selectedRules);
+            const response = await app.request(`/${route}?${params}`);
+            expect(response.status).toBe(200);
+            const text = await response.text();
+            return route === 'surge' ? text.replace(/^#!MANAGED-CONFIG[^\n]*\n/, '') : text;
+        };
+        const empty = await request('[]');
+        const omitted = await request();
+        expect(omitted).toBe(await request('minimal'));
+        const fallback = t('outboundNames.Fall Back');
+        for (const name of PREDEFINED_RULE_SETS.minimal.map(key => t(`outboundNames.${key}`))) {
+            expect(omitted).toContain(name);
+            expect(empty).not.toContain(name);
+        }
+
+        if (route === 'singbox') {
+            const { route: routing } = JSON.parse(empty);
+            expect(routing.final).toBe(fallback);
+            expect(routing.rules).toEqual(expect.arrayContaining([
+                expect.objectContaining({ domain: expect.arrayContaining(['captive.apple.com']), outbound: 'DIRECT' }),
+                { domain_suffix: ['work.example'], outbound: 'Work' }
+            ]));
+            expect(routing.rules.every(rule => !rule.rule_set)).toBe(true);
+            return;
+        }
+
+        const expected = {
+            clash: ['DOMAIN,captive.apple.com,DIRECT', 'DOMAIN-SUFFIX,work.example,Work', `MATCH,${fallback}`],
+            surge: ['DOMAIN,captive.apple.com,DIRECT', 'DOMAIN-SUFFIX,work.example,Work', `FINAL,${fallback}`],
+            subconverter: ['ruleset=DIRECT,[]DOMAIN,captive.apple.com', 'ruleset=Work,[]DOMAIN-SUFFIX,work.example', `ruleset=${fallback},[]FINAL`]
+        };
+        for (const line of expected[route]) expect(empty).toContain(line);
+        if (route === 'clash') expect(yaml.load(empty)['rule-providers'] ?? {}).toEqual({});
+    });
+});
+
+describe('form state', () => {
+    it('ignores an older resolve response while a newer resolve is pending', async () => {
+        const { form } = setupForm();
+        const oldResponse = Promise.withResolvers();
+        const newResponse = Promise.withResolvers();
+        vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(oldResponse.promise).mockReturnValueOnce(newResponse.promise));
+
+        form.input = `${origin}/s/old`;
+        const oldParse = form.tryParseSubscriptionUrl(form.input);
+        form.input = `${origin}/s/new`;
+        const newParse = form.tryParseSubscriptionUrl(form.input);
+        oldResponse.resolve(Response.json({ originalUrl: subscription({ ua: 'old' }) }));
+        await oldParse;
+        expect(form.input).toBe(`${origin}/s/new`);
+        expect(form.parsingUrl).toBe(true);
+        newResponse.resolve(Response.json({ originalUrl: subscription({ ua: 'new' }) }));
+        await newParse;
+        expect(form.input).toBe(node);
+        expect(form.customUA).toBe('new');
+        expect(form.parsingUrl).toBe(false);
+    });
+
+    it.each(['submitForm', 'clearAll'])('discards a stale resolve body that arrives after %s', async (action) => {
+        const { form } = setupForm();
+        const body = Promise.withResolvers();
+        const json = vi.fn(() => body.promise);
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json })));
+        form.input = `${origin}/c/old`;
+        const resolving = form.tryParseSubscriptionUrl(form.input);
+        await Promise.resolve();
+        expect(json).toHaveBeenCalledOnce();
+        if (action === 'submitForm') form.input = node;
+        await form[action]();
+        body.resolve({ originalUrl: subscription({ ua: 'old' }) });
+        await resolving;
+        expect(form.input).toBe(action === 'submitForm' ? node : '');
+        expect(form.customUA).toBe('');
+        expect(form.parsingUrl).toBe(false);
+    });
+
+    it('reuses an in-flight resolve when Convert is clicked on the same pasted short link', async () => {
+        const { form } = setupForm();
+        const body = Promise.withResolvers();
+        const fetchMock = vi.fn(async () => ({ ok: true, json: () => body.promise }));
+        vi.stubGlobal('fetch', fetchMock);
+        form.input = `${origin}/c/pending`;
+        const resolving = form.tryParseSubscriptionUrl(form.input);
+        const submitting = form.submitForm();
+        body.resolve({ originalUrl: subscription({ ua: 'restored' }) });
+        await Promise.all([resolving, submitting]);
+        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(form.input).toBe(node);
+        expect(form.customUA).toBe('restored');
+        expect(new URL(form.generatedLinks.clash).searchParams.get('config')).toBe(node);
+        expect(new URL(form.generatedLinks.clash).searchParams.get('ua')).toBe('restored');
+    });
+
+    it('keeps current shortened links when an earlier request finishes last', async () => {
+        const { form } = setupForm();
+        const oldResponse = Promise.withResolvers();
+        const newResponse = Promise.withResolvers();
+        vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(oldResponse.promise).mockReturnValueOnce(newResponse.promise));
+        form.input = node;
+        await form.submitForm();
+        const oldRequest = form.shortenLinks();
+        form.input = 'proxies: []';
+        await form.submitForm();
+        const newRequest = form.shortenLinks();
+        newResponse.resolve(new Response('new-code'));
+        await newRequest;
+        oldResponse.resolve(new Response('old-code'));
+        await oldRequest;
+        expect(form.generatedLinks).not.toHaveProperty('xray');
+        expect(form.shortenedLinks).toEqual({ singbox: `${origin}/b/new-code`, clash: `${origin}/c/new-code`, surge: `${origin}/s/new-code` });
+        expect(form.shortening).toBe(false);
+    });
+
+    it('discards an in-flight shorten response when the input is cleared', async () => {
+        const { form } = setupForm();
+        const response = Promise.withResolvers();
+        vi.stubGlobal('fetch', vi.fn(() => response.promise));
+        form.input = node;
+        await form.submitForm();
+        const shortening = form.shortenLinks();
+        form.clearAll();
+        const text = vi.fn(async () => 'old-code');
+        response.resolve({ ok: true, text });
+        await shortening;
+        expect(text).not.toHaveBeenCalled();
+        expect(form).toMatchObject({ input: '', generatedLinks: null, shortenedLinks: null, shortening: false });
+    });
+
+    it('restores named and explicit selections and resets old advanced fields', async () => {
+        const { form, editor, window } = setupForm({ path: '/?configId=surge_old' });
+        form.populateFormFromUrl(subscription({
+            selectedRules: 'comprehensive', customRules: JSON.stringify(customRules), ua: 'Old UA',
+            configId: 'surge_saved', group_by_country: 'true', include_auto_select: 'true', external_controller: 'example.com:9090',
+            external_ui_download_url: 'https://example.com/ui.zip'
+        }));
+        expect(form.selectedPredefinedRule).toBe('comprehensive');
+        expect(form.selectedRules).toEqual(PREDEFINED_RULE_SETS.comprehensive);
+        expect(editor).toMatchObject({ mode: 'json', rules: customRules });
+        expect(form).toMatchObject({ showAdvanced: true, currentConfigId: 'surge_saved', enableClashUI: true });
+        expect(window.location.searchParams.get('configId')).toBe('surge_saved');
+        form.configEditor = '[General]\nloglevel = notify';
+        form.configType = 'surge';
+        form.configValidationState = 'success';
+
+        form.populateFormFromUrl(subscription());
+        expect(form).toMatchObject({
+            selectedPredefinedRule: 'minimal', selectedRules: PREDEFINED_RULE_SETS.minimal, customRules: [], customUA: '',
+            currentConfigId: '', groupByCountry: false, includeAutoSelect: false, enableClashUI: false,
+            externalController: '', externalUiDownloadUrl: '', showAdvanced: false, configEditor: '',
+            configType: 'singbox', configValidationState: ''
+        });
+        expect(window.location.searchParams.has('configId')).toBe(false);
+        expect(editor).toMatchObject({ mode: 'form', rules: [], jsonError: null, jsonValid: false });
+
+        form.populateFormFromUrl(subscription({ selectedRules: '[]', customRules: '[]' }));
+        expect(form).toMatchObject({ selectedPredefinedRule: 'custom', selectedRules: [], showAdvanced: true });
+        await form.submitForm();
+        expect(new URL(form.generatedLinks.clash).searchParams.get('selectedRules')).toBe('[]');
+        expect(new URL(form.getSubconverterUrl()).searchParams.get('selectedRules')).toBe('[]');
+        form.populateFormFromUrl(subscription({ selectedRules: 'unknown', customRules: '{}' }));
+        expect(form).toMatchObject({ selectedPredefinedRule: 'minimal', showAdvanced: false, customRules: [] });
+    });
+
+    it('updates previews and copies on edits, and blocks invalid JSON until it is corrected or cleared', async () => {
+        const { form, editor, watches } = setupForm();
+        form.input = node;
+        const writeText = vi.fn(async () => {});
+        vi.stubGlobal('navigator', { clipboard: { writeText } });
+        const previewRules = () => new URL(form.getSubconverterUrl()).searchParams.get('customRules');
+
+        editor.addRule();
+        editor.rules[0].name = 'Local';
+        watches.get('rules')();
+        expect(JSON.parse(previewRules())[0].name).toBe('Local');
+        editor.removeRule(0);
+        watches.get('rules')();
+        expect(previewRules()).toBeNull();
+
+        editor.setMode('json');
+        const edit = (content) => {
+            editor.jsonContent = content;
+            watches.get('jsonContent')();
+        };
+        edit(JSON.stringify(customRules));
+        expect(JSON.parse(previewRules())).toEqual(customRules);
+        form.copySubconverterUrl();
+        expect(writeText).toHaveBeenLastCalledWith(form.getSubconverterUrl());
+        for (const invalid of ['{', '{}']) {
+            edit(invalid);
+            expect(editor.jsonError).toBeTruthy();
+            expect(editor.jsonValid).toBe(false);
+            expect(form.getSubconverterUrl()).toBe('');
+            form.copySubconverterUrl();
+            expect(writeText).toHaveBeenCalledOnce();
+            await form.submitForm();
+            expect(alert).toHaveBeenLastCalledWith(t('customRulesInvalid'));
+            expect(form.generatedLinks).toBeNull();
+        }
+
+        edit(' \n ');
+        expect(editor).toMatchObject({ rules: [], jsonError: null, jsonValid: false });
+        expect(previewRules()).toBeNull();
+        await form.submitForm();
+        expect(new URL(form.generatedLinks.clash).searchParams.get('customRules')).toBe('[]');
+        edit(JSON.stringify(customRules));
+        await form.submitForm();
+        expect(JSON.parse(new URL(form.generatedLinks.clash).searchParams.get('customRules'))).toEqual(customRules);
+    });
+
+    it.each([undefined, 'fa', 'ru'])('pins language %s for protocol links and Subconverter', async (lang) => {
+        const { form } = setupForm({ lang });
+        form.input = node;
+        await form.submitForm();
+        const links = [...Object.values(form.generatedLinks), form.getSubconverterUrl()];
+        expect(links).toHaveLength(5);
+        for (const link of links) expect(new URL(link).searchParams.getAll('lang')).toEqual([lang || 'zh-CN']);
+    });
+
+    it.each(['proxies: []', 'proxy-providers: {}', '{"outbounds":[]}', '{"inbounds":[]}', '{"route":{}}', surgeIni, '[Proxy]\nTest = direct'])('shortens structured input %j without Xray', async (input) => {
+        const { form } = setupForm();
+        const app = createApp({ kv: new MemoryKVAdapter() });
+        const fetch = vi.fn((url, options) => app.request(url, options));
+        vi.stubGlobal('fetch', fetch);
+        form.input = input;
+        await form.submitForm();
+        expect(Object.keys(form.generatedLinks)).toEqual(['singbox', 'clash', 'surge']);
+        await form.shortenLinks();
+        expect(Object.keys(form.shortenedLinks)).toEqual(['singbox', 'clash', 'surge']);
+        expect(JSON.parse(fetch.mock.calls[0][1].body).url).toBe(form.generatedLinks.singbox);
+        const response = await app.request(`${origin}/resolve?${new URLSearchParams({ url: form.shortenedLinks.clash })}`);
+        expect(response.status).toBe(200);
+        expect(new URL((await response.json()).originalUrl).searchParams.get('config')).toBe(input);
+    });
+
+    it.each([`${node}\n${node}`, 'https://example.com/clash?token=test'])('keeps Xray for ordinary input %j', async (input) => {
+        const { form } = setupForm();
+        expect(form.isSubscriptionUrl(input)).toBe(false);
+        form.input = input;
+        await form.submitForm();
+        expect(form.generatedLinks.xray).toContain('/xray?');
+    });
+
+    it.each([
+        Buffer.from('proxies:\n  - name: HK\n    type: ss\n    server: hk.example\n    port: 443\n    cipher: aes-128-gcm\n    password: p').toString('base64'),
+        Buffer.from('{"outbounds":[{"type":"shadowsocks","tag":"HK"}]}').toString('base64'),
+        Buffer.from(surgeIni).toString('base64')
+    ])('hides Xray for Base64-encoded structured config', async (encoded) => {
+        const { form } = setupForm();
+        form.input = encoded;
+        await form.submitForm();
+        expect(Object.keys(form.generatedLinks)).toEqual(['singbox', 'clash', 'surge']);
+    });
+
+    it('resolves a pasted short link before generating links when Convert is clicked during debounce', async () => {
+        const { form } = setupForm();
+        const shortUrl = `${origin}/c/fast-code`;
+        const resolvedUrl = `${origin}/clash?${new URLSearchParams({ config: node, group_by_country: 'true', selectedRules: 'minimal' })}`;
+        vi.stubGlobal('fetch', vi.fn(async (url) => {
+            expect(url).toBe(`/resolve?url=${encodeURIComponent(shortUrl)}`);
+            return new Response(JSON.stringify({ originalUrl: resolvedUrl }), { headers: { 'Content-Type': 'application/json' } });
+        }));
+        form.input = shortUrl;
+        form.handleInputChange(shortUrl);
+        await form.submitForm();
+        expect(form.input).toBe(node);
+        expect(form.groupByCountry).toBe(true);
+        expect(new URL(form.generatedLinks.clash).searchParams.get('config')).toBe(node);
+        expect(new URL(form.generatedLinks.clash).searchParams.get('group_by_country')).toBe('true');
+        expect(form.generatedLinks.xray).toContain('/xray?');
+    });
+
+    it('discards a stale saveBaseConfig response after URL population clears configId', async () => {
+        const { form, window } = setupForm();
+        let resolveSave;
+        vi.stubGlobal('fetch', vi.fn(() => new Promise(resolve => { resolveSave = resolve; })));
+        form.configType = 'singbox';
+        form.configEditor = '{"log":{"level":"info"}}';
+        const pendingSave = form.saveBaseConfig();
+        form.customShortCode = 'occupied-code';
+
+        form.populateFormFromUrl(new URL(`${origin}/clash?${new URLSearchParams({ config: node })}`));
+        expect(form.currentConfigId).toBe('');
+        expect(form.customShortCode).toBe('');
+
+        resolveSave(new Response('singbox_stale'));
+        await pendingSave;
+        expect(form.currentConfigId).toBe('');
+        expect(form.savingConfig).toBe(false);
+        expect(window.history.replaceState).toHaveBeenLastCalledWith({}, '', '/');
+    });
+
+    it('immediately restores the Convert button when input is cleared or changed during an in-flight resolve', async () => {
+        const { form } = setupForm();
+        const deferred = Promise.withResolvers();
+        vi.stubGlobal('fetch', vi.fn(() => deferred.promise));
+        form.input = `${origin}/c/slow`;
+        const submitting = form.submitForm();
+        expect(form.loading).toBe(true);
+
+        form.clearAll();
+        expect(form.loading).toBe(false);
+        expect(form.parsingUrl).toBe(false);
+
+        form.input = node;
+        form.handleInputChange(node);
+        await form.submitForm();
+        expect(form.loading).toBe(false);
+        expect(form.generatedLinks.clash).toContain('/clash?');
+
+        deferred.resolve(new Response('', { status: 404 }));
+        await submitting;
+        expect(form.loading).toBe(false);
+        expect(form.generatedLinks.clash).toContain('/clash?');
+
+        const older = Promise.withResolvers();
+        const newer = Promise.withResolvers();
+        let calls = 0;
+        vi.stubGlobal('fetch', vi.fn(() => (calls++ === 0 ? older.promise : newer.promise)));
+        form.input = `${origin}/c/first`;
+        const firstSubmit = form.submitForm();
+        form.input = `${origin}/c/second`;
+        form.handleInputChange(form.input);
+        const secondSubmit = form.submitForm();
+        expect(form.loading).toBe(true);
+
+        older.resolve(Response.json({ originalUrl: subscription({ ua: 'first' }) }));
+        await firstSubmit;
+        expect(form.loading).toBe(true);
+        expect(form.generatedLinks).toBeNull();
+
+        newer.resolve(Response.json({ originalUrl: subscription({ ua: 'second' }) }));
+        await secondSubmit;
+        expect(form.loading).toBe(false);
+        expect(new URL(form.generatedLinks.clash).searchParams.get('ua')).toBe('second');
+    });
+});
+
+describe('delivered browser script', () => {
+    it('loads the bundle in a fresh global context and saves Surge INI using shared parsing', async () => {
+        const window = { APP_TRANSLATIONS: {}, history: { replaceState() {} }, location: new URL(origin) };
+        const fetch = vi.fn(async () => new Response('surge_test'));
+        runInNewContext(await readFile('public/assets/form.min.js', 'utf8'), { window, fetch, URL, alert() {} });
+        const form = window.formData();
+        form.configType = 'surge';
+        form.configEditor = surgeIni;
+        await form.saveBaseConfig();
+        expect(form.currentConfigId).toBe('surge_test');
+        expect(JSON.parse(JSON.parse(fetch.mock.calls[0][1].body).content)).toEqual(parseSurgeConfigInput(surgeIni).configObject);
+    });
+
+    it('escapes data, loads the bundle synchronously and gates copy success on the clipboard Promise', async () => {
+        const html = String(Form({ t: key => key === 'confirmClearAll' ? '</script><script>bad' : t(key), lang: 'en-US' }));
+        expect(html).toMatch(/<\/script>\s*<script src="\/assets\/form\.min\.js"><\/script>/);
+        expect(html).toContain('\\u003c/script>\\u003cscript>bad');
+        expect(html).not.toMatch(/formLogicFn\.toString|__name|function customRulesData/);
+        expect(html).toMatch(/writeText\([^;]+?\)\.then\(\(\) =&gt; \{ copied =/);
+        expect(html).toContain('x-show="generatedLinks?.xray"');
+        await expect(stat('src/components/SubscribeLinks.jsx')).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+});

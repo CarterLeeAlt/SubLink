@@ -1,37 +1,35 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { runInNewContext } from 'node:vm';
 import yaml from 'js-yaml';
 import { formLogicFn } from '../src/components/formLogic.js';
+import { PREDEFINED_RULE_SETS } from '../src/config/rules.js';
 
 function createFormData(savedSettings = {}) {
-  const fakeWindow = { location: new URL('https://sublink.example/'), APP_TRANSLATIONS: {}, PREDEFINED_RULE_SETS: {}, jsyaml: yaml };
-  const storage = { getItem: key => savedSettings[key] ?? null };
-  const document = { querySelector: () => null };
-  const load = new Function('window', 'localStorage', 'document', 'setTimeout',
-    '(' + formLogicFn.toString() + ')(); return window.formData();');
-  const data = load(fakeWindow, storage, document, () => {});
+  const fakeWindow = Object.assign(new EventTarget(), {
+    location: new URL('https://sublink.example/'), APP_TRANSLATIONS: {}, PREDEFINED_RULE_SETS, jsyaml: yaml,
+    history: { replaceState() {} }
+  });
+  vi.stubGlobal('window', fakeWindow);
+  vi.stubGlobal('localStorage', { getItem: key => savedSettings[key] ?? null });
+  formLogicFn();
+  const data = window.formData();
   data.$watch = () => {};
   return data;
 }
 
-describe('formLogic toString fix', () => {
-  it('includes parseSurgeConfigInput definition in toString output', () => {
-    const fnString = formLogicFn.toString();
+afterEach(() => vi.unstubAllGlobals());
 
-    // Verify the function references parseSurgeConfigInput
-    expect(fnString).toContain('parseSurgeConfigInput');
-
-    // Verify the arrow function definitions ARE included
-    expect(fnString).toMatch(/(?:const|var|let)\s+parseSurgeConfigInput\s*=/);
-    expect(fnString).toMatch(/(?:const|var|let)\s+parseSurgeValue\s*=/);
-    expect(fnString).toMatch(/(?:const|var|let)\s+convertSurgeIniToJson\s*=/);
-  });
-
-  it('does not contain __name calls that break in browser runtime', () => {
-    const fnString = formLogicFn.toString();
-    // Ensure no function declarations that esbuild would inject __name() for
-    expect(fnString).not.toMatch(/^\s*function\s+parseSurgeValue\b/m);
-    expect(fnString).not.toMatch(/^\s*function\s+convertSurgeIniToJson\b/m);
-    expect(fnString).not.toMatch(/^\s*function\s+parseSurgeConfigInput\b/m);
+describe('browser form data', () => {
+  it('loads the production bundle and validates Surge INI without injected helpers', async () => {
+    const window = { APP_TRANSLATIONS: {} };
+    runInNewContext(await readFile('public/assets/form.min.js', 'utf8'), { window });
+    const data = window.formData();
+    data.configType = 'surge';
+    data.configEditor = '[General] ; settings\nloglevel = notify // comments';
+    data.validateBaseConfig();
+    expect(data.configValidationState).toBe('success');
+    expect(window.customRulesData().rules).toEqual([]);
   });
 
   it('formData() returns a valid Alpine data object', () => {

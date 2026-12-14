@@ -36,30 +36,29 @@ function sanitizeRuleIds(values) {
 	return toStringArray(values).filter(v => SAFE_RULE_ID_RE.test(v) && !v.includes('..'));
 }
 
-// Helper function to get outbounds based on selected rule names
-export function getOutbounds(selectedRuleNames) {
-	if (!selectedRuleNames || !Array.isArray(selectedRuleNames)) {
-		return [];
+function resolveRuleSelection(selection) {
+	if (selection == null || selection === '') return PREDEFINED_RULE_SETS.minimal;
+	if (typeof selection === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selection)) {
+		return PREDEFINED_RULE_SETS[selection];
 	}
+	return Array.isArray(selection) ? selection : [];
+}
+
+export function getOutbounds(selectedRules) {
+	const selectedRuleNames = resolveRuleSelection(selectedRules);
 	return UNIFIED_RULES
 		.filter(rule => selectedRuleNames.includes(rule.name))
 		.map(rule => rule.name);
 }
 
 // Helper function to generate rules based on selected rule names
-export function generateRules(selectedRules = [], customRules = []) {
-	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
-		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
-	}
-
-	if (!selectedRules || selectedRules.length === 0) {
-		selectedRules = PREDEFINED_RULE_SETS.minimal;
-	}
+export function generateRules(selectedRules, customRules = []) {
+	const selectedRuleNames = resolveRuleSelection(selectedRules);
 
 	const rules = [];
 
 	UNIFIED_RULES.forEach(rule => {
-		if (selectedRules.includes(rule.name)) {
+		if (selectedRuleNames.includes(rule.name)) {
 			rules.push({
 				site_rules: rule.site_rules,
 				ip_rules: rule.ip_rules,
@@ -96,16 +95,8 @@ export function getDomainRuleBatches(rules) {
 	return [...rules.slice(0, predefinedStart).map(rule => [rule]), rules.slice(predefinedStart)];
 }
 
-export function generateRuleSets(selectedRules = [], customRules = []) {
-	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
-		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
-	}
-
-	if (!selectedRules || selectedRules.length === 0) {
-		selectedRules = PREDEFINED_RULE_SETS.minimal;
-	}
-
-	const selectedRulesSet = new Set(selectedRules);
+export function generateRuleSets(selectedRules, customRules = []) {
+	const selectedRulesSet = new Set(resolveRuleSelection(selectedRules));
 
 	const siteRuleSets = new Set();
 	const ipRuleSets = new Set();
@@ -145,20 +136,12 @@ export function generateRuleSets(selectedRules = [], customRules = []) {
 }
 
 // Generate rule sets for Clash using .mrs format
-export function generateClashRuleSets(selectedRules = [], customRules = [], useMrs = true) {
-	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
-		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
-	}
-
-	if (!selectedRules || selectedRules.length === 0) {
-		selectedRules = PREDEFINED_RULE_SETS.minimal;
-	}
-
+export function generateClashRuleSets(selectedRules, customRules = [], useMrs = true) {
 	// Determine format based on client compatibility
 	const format = useMrs ? 'mrs' : 'yaml';
 	const ext = useMrs ? '.mrs' : '.yaml';
 
-	const selectedRulesSet = new Set(selectedRules);
+	const selectedRulesSet = new Set(resolveRuleSelection(selectedRules));
 
 	const siteRuleSets = new Set();
 	const ipRuleSets = new Set();
@@ -194,18 +177,6 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 			interval: 86400
 		};
 	});
-
-	// Add Non-China rule set if not included
-	if (!selectedRules.includes('Non-China')) {
-		site_rule_providers['geolocation-!cn'] = {
-			type: 'http',
-			format: format,
-			behavior: 'domain',
-			url: `${CLASH_SITE_RULE_SET_BASE_URL}geolocation-!cn${ext}`,
-			path: `./ruleset/geolocation-!cn${ext}`,
-			interval: 86400
-		};
-	}
 
 	// Add custom rules
 	if (customRules) {

@@ -184,3 +184,6 @@ AGENTS.local.md
 
 # Local upstream source references
 .upstreams/
+
+# Generated frontend assets
+/public/assets/

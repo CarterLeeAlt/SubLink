@@ -26,7 +26,7 @@ async function buildForVercel() {
         outfile: path.join(outDir, 'createApp.js'),
         platform: 'node',
         sourcemap: isProduction ? false : true,
-        target: ['node18']
+        target: ['node22']
     });
     console.log('✓ Built dist/vercel/createApp.js for the Vercel runtime');
 }

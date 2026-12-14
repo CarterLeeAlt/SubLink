@@ -111,11 +111,10 @@ function pickDirectDnsResolverTag(servers, outbounds, allowFallback = true) {
 export class SingboxConfigBuilder extends BaseConfigBuilder {
     proxyDetourField = 'detour';
 
-    constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = false) {
+    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = false) {
         const defaultBaseConfig = singboxVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
-        super(inputString, baseConfig ?? defaultBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
+        super(inputString, baseConfig ?? defaultBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
 
-        this.selectedRules = selectedRules;
         this.customRules = customRules;
         this.countryGroupNames = [];
         this.manualGroupName = null;

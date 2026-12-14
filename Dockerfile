@@ -9,6 +9,8 @@ RUN npm install
 
 COPY src ./src
 COPY public ./public
+COPY tailwind.config.cjs ./
+COPY scripts/build-assets.mjs ./scripts/
 
 RUN npm run build:node
 
@@ -19,7 +21,7 @@ ENV NODE_ENV=production
 ENV PORT=8787
 
 COPY --from=builder /app/dist ./dist
-COPY public ./public
+COPY --from=builder /app/public ./public
 
 EXPOSE 8787
 
