@@ -247,7 +247,7 @@ it('prunes indirect group detour chains and dangling route rules when AnyTLS is 
     expect(config.route.rules.some(r => r.outbound === 'ViaGroup')).toBe(false);
 });
 
-it('prunes detour chains when a duplicate tag is deduplicated away and rejects broken http_clients detours', async () => {
+it('rewrites detour chains when a duplicate tag is deduplicated away and rejects broken http_clients detours', async () => {
     const dedupInput = JSON.stringify({
         outbounds: [
             { type: 'shadowsocks', tag: 'Keep', server: '1.2.3.4', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
@@ -257,7 +257,8 @@ it('prunes detour chains when a duplicate tag is deduplicated away and rejects b
         ]
     });
     const dedupConfig = await new SingboxConfigBuilder(dedupInput, [], [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build();
-    expect(dedupConfig.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['Keep']);
+    expect(dedupConfig.outbounds.filter(o => o.server).map(o => o.tag)).toEqual(['Keep', 'Chain']);
+    expect(dedupConfig.outbounds.find(o => o.tag === 'Chain').detour).toBe('Keep');
 
     const httpClientInput = JSON.stringify({
         http_clients: [{ tag: 'rules', detour: 'DROP' }],

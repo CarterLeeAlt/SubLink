@@ -8,6 +8,8 @@
  * - TUIC: ProxyName = tuic, server, port, uuid=xxx, password=xxx, ...
  * - Hysteria2: ProxyName = hysteria2, server, port, password=xxx, ...
  */
+import { createUtlsConfig, normalizeHysteria2PortRanges, parseArray, parseBandwidthMbps, parseBool, parseMaybeNumber } from '../utils.js';
+import { splitSurgeParts, stripSurgeComment } from '../utils/surgeConfigParser.js';
 
 /**
  * Parse key=value parameters from a Surge proxy line
@@ -21,26 +23,29 @@ function parseParams(parts) {
         const eqIndex = trimmed.indexOf('=');
         if (eqIndex > 0) {
             const key = trimmed.slice(0, eqIndex).trim();
-            const value = trimmed.slice(eqIndex + 1).trim();
+            const value = trimmed.slice(eqIndex + 1).trim().replace(/^"(.*)"$/, '$1');
             params[key] = value;
         }
     }
     return params;
 }
 
-/**
- * Parse boolean value from Surge format (case-insensitive)
- * @param {string} value 
- * @returns {boolean}
- */
-function parseBool(value) {
-    if (value === undefined || value === null) return false;
-    if (value === true || value === 1) return true;
-    if (typeof value === 'string') {
-        const lower = value.toLowerCase();
-        return lower === 'true' || lower === '1' || lower === 'yes';
+function parseSurgeBool(value) {
+    const normalized = value?.toLowerCase();
+    if (normalized === 'yes') return true;
+    if (normalized === 'no') return false;
+    return parseBool(normalized);
+}
+
+function parseSurgeHeaders(value) {
+    if (!value) return undefined;
+    const headers = [];
+    for (const entry of value.split('|')) {
+        const separator = entry.indexOf(':');
+        const name = entry.slice(0, separator).trim();
+        if (separator > 0 && name) headers.push([name, entry.slice(separator + 1).trim()]);
     }
-    return false;
+    return headers.length > 0 ? Object.fromEntries(headers) : undefined;
 }
 
 /**
@@ -51,8 +56,8 @@ function parseBool(value) {
 export function convertSurgeProxyToObject(line) {
     if (!line || typeof line !== 'string') return null;
 
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) {
+    const trimmed = stripSurgeComment(line);
+    if (!trimmed || trimmed.startsWith('#')) {
         return null;
     }
 
@@ -63,8 +68,7 @@ export function convertSurgeProxyToObject(line) {
     const tag = trimmed.slice(0, eqIndex).trim();
     const rest = trimmed.slice(eqIndex + 1).trim();
 
-    // Split by comma to get parts
-    const parts = rest.split(',').map(p => p.trim());
+    const parts = splitSurgeParts(rest).map(p => p.trim());
     if (parts.length < 3) return null;
 
     const type = parts[0].toLowerCase();
@@ -75,26 +79,41 @@ export function convertSurgeProxyToObject(line) {
 
     // Parse remaining parameters
     const params = parseParams(parts.slice(3));
+    const detour = params['underlying-proxy']?.trim();
+    const common = { tag, server, server_port: port, ...(detour ? { detour } : {}) };
+    const tfo = parseSurgeBool(params.tfo ?? params['tcp-fast-open'] ?? params['fast-open']);
 
-    // Build TLS config if needed
-    const buildTls = () => {
-        if (!parseBool(params.tls)) return undefined;
+    const buildTls = (implicitTls = false) => {
+        const reality = params['reality-public-key'];
+        if (!implicitTls && !reality && !parseSurgeBool(params.tls)) return undefined;
+        const fingerprint = params['server-cert-fingerprint-sha256'];
+        const utls = createUtlsConfig(params['client-fingerprint'] || (reality ? 'chrome' : undefined));
         return {
             enabled: true,
             server_name: params.sni || params['server-name'] || server,
-            insecure: parseBool(params['skip-cert-verify']),
-            alpn: params.alpn ? params.alpn.split(',').map(a => a.trim()) : undefined
+            insecure: parseSurgeBool(params['skip-cert-verify']),
+            alpn: parseArray(params.alpn),
+            ...(fingerprint ? { cert_fingerprint: fingerprint.replace(/[:-]/g, '') } : {}),
+            ...(utls ? { utls } : {}),
+            ...(reality ? {
+                reality: { enabled: true, public_key: reality, short_id: params['reality-short-id'] }
+            } : {})
         };
     };
 
-    // Build transport config
     const buildTransport = () => {
+        if (parseSurgeBool(params.grpc)) {
+            return { type: 'grpc', service_name: params['grpc-service-name'] };
+        }
+        if (parseSurgeBool(params.xhttp)) {
+            return { type: 'xhttp', path: params['xhttp-path'] || '/', host: params['xhttp-host'], mode: params['xhttp-mode'] || 'auto' };
+        }
         const wsPath = params['ws-path'] || params.path;
-        if (params.ws === 'true' || wsPath) {
+        if (parseSurgeBool(params.ws) || wsPath) {
             return {
-                type: 'ws',
+                type: parseSurgeBool(params['ws-http-upgrade']) ? 'httpupgrade' : 'ws',
                 path: wsPath,
-                headers: params['ws-headers'] ? { host: params['ws-headers'] } : undefined
+                headers: parseSurgeHeaders(params['ws-headers'])
             };
         }
         return undefined;
@@ -102,87 +121,101 @@ export function convertSurgeProxyToObject(line) {
 
     switch (type) {
         case 'ss':
-        case 'shadowsocks':
+        case 'shadowsocks': {
+            const mode = params.obfs;
             return {
-                tag,
+                ...common,
                 type: 'shadowsocks',
-                server,
-                server_port: port,
                 method: params['encrypt-method'] || params.method || params.cipher,
                 password: params.password,
                 network: 'tcp',
-                tcp_fast_open: parseBool(params.tfo || params['tcp-fast-open'])
+                tcp_fast_open: tfo,
+                ...(mode && mode !== 'none' ? {
+                    plugin: 'obfs',
+                    plugin_opts: { mode, host: params['obfs-host'], path: params['obfs-uri'] }
+                } : {})
             };
+        }
 
         case 'vmess':
             return {
-                tag,
-                type: 'vmess',
-                server,
-                server_port: port,
+                ...common,
+                type,
                 uuid: params.username || params.uuid,
-                alter_id: parseInt(params.alterId) || 0,
-                security: params.cipher || params.security || 'auto',
+                alter_id: parseSurgeBool(params['vmess-aead']) === false ? 1 : 0,
+                security: params['encrypt-method'] || params.cipher || params.security || 'auto',
                 network: 'tcp',
-                tcp_fast_open: parseBool(params.tfo || params['tcp-fast-open']),
+                tcp_fast_open: tfo,
                 tls: buildTls(),
                 transport: buildTransport()
             };
 
+        case 'vless': {
+            const transport = buildTransport();
+            return {
+                ...common,
+                type,
+                uuid: params.username || params.uuid,
+                flow: params.flow,
+                ...(params.encryption && params.encryption !== 'none' ? { encryption: params.encryption } : {}),
+                network: transport?.type || 'tcp',
+                tcp_fast_open: tfo,
+                tls: buildTls(),
+                transport
+            };
+        }
+
         case 'trojan':
             return {
-                tag,
-                type: 'trojan',
-                server,
-                server_port: port,
+                ...common,
+                type,
                 password: params.password,
                 network: 'tcp',
-                tcp_fast_open: parseBool(params.tfo || params['tcp-fast-open']),
-                tls: {
-                    enabled: true,
-                    server_name: params.sni || params['server-name'] || server,
-                    insecure: parseBool(params['skip-cert-verify']),
-                    alpn: params.alpn ? params.alpn.split(',').map(a => a.trim()) : undefined
-                },
+                tcp_fast_open: tfo,
+                tls: buildTls(true),
                 transport: buildTransport()
             };
 
         case 'tuic':
+        case 'tuic-v5':
             return {
-                tag,
+                ...common,
                 type: 'tuic',
-                server,
-                server_port: port,
                 uuid: params.uuid,
                 password: params.password,
+                ...(params.token ? { token: params.token } : {}),
                 congestion_control: params['congestion-controller'] || params.congestion_control,
                 udp_relay_mode: params['udp-relay-mode'],
-                tls: {
-                    enabled: true,
-                    server_name: params.sni || params['server-name'] || server,
-                    insecure: parseBool(params['skip-cert-verify']),
-                    alpn: params.alpn ? params.alpn.split(',').map(a => a.trim()) : undefined
-                }
+                fast_open: tfo,
+                tls: buildTls(true)
             };
 
         case 'hysteria2':
-        case 'hy2':
+        case 'hy2': {
+            const obfsPassword = params['salamander-password'] || params['obfs-password'];
             return {
-                tag,
+                ...common,
                 type: 'hysteria2',
-                server,
-                server_port: port,
                 password: params.password,
-                tls: {
-                    enabled: true,
-                    server_name: params.sni || params['server-name'] || server,
-                    insecure: parseBool(params['skip-cert-verify']),
-                    alpn: params.alpn ? params.alpn.split(',').map(a => a.trim()) : undefined
-                },
-                obfs: params['obfs-password'] ? {
-                    type: params.obfs || 'salamander',
-                    password: params['obfs-password']
-                } : undefined
+                tls: buildTls(true),
+                obfs: obfsPassword ? {
+                    type: params['salamander-password'] ? 'salamander' : params.obfs || 'salamander',
+                    password: obfsPassword
+                } : undefined,
+                down: parseBandwidthMbps(params['download-bandwidth']),
+                ports: normalizeHysteria2PortRanges(params['port-hopping']),
+                hop_interval: parseMaybeNumber(params['port-hopping-interval']),
+                fast_open: tfo
+            };
+        }
+
+        case 'anytls':
+            return {
+                ...common,
+                type,
+                password: params.password,
+                tcp_fast_open: tfo,
+                tls: buildTls(true)
             };
 
         case 'http':

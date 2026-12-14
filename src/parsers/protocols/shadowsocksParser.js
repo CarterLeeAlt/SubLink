@@ -1,12 +1,4 @@
-import { base64ToBinary } from '../../utils.js';
-
-function parseServer(serverPart) {
-    const match = serverPart.match(/\[([^\]]+)\]:(\d+)/);
-    if (match) {
-        return [match[1], match[2]];
-    }
-    return serverPart.split(':');
-}
+import { parseServerInfo, parseUrlParams, tryDecodeBase64 } from '../../utils.js';
 
 const OBFS_PLUGIN_ALIASES = new Set(['simple-obfs', 'obfs-local']);
 
@@ -117,49 +109,30 @@ function createConfig(tag, server, server_port, method, password, pluginInfo) {
 }
 
 export function parseShadowsocks(url) {
-    let parts = url.replace('ss://', '').split('#');
-    let mainPart = parts[0];
-    let tag = parts[1];
-    if (tag && tag.includes('%')) {
-        tag = decodeURIComponent(tag);
-    }
+    const { addressPart, params, name } = parseUrlParams(url);
+    const wrapped = !addressPart.includes('@');
+    const address = wrapped ? tryDecodeBase64(addressPart) : addressPart;
+    const separator = address?.lastIndexOf('@') ?? -1;
+    if (separator < 0) return null;
 
-    // Extract query parameters (for plugin support)
-    let queryString = '';
-    const queryIndex = mainPart.indexOf('?');
-    if (queryIndex !== -1) {
-        queryString = mainPart.substring(queryIndex + 1);
-        mainPart = mainPart.substring(0, queryIndex);
-    }
-
-    // Parse plugin from query string
-    let pluginInfo = null;
-    if (queryString) {
-        const params = new URLSearchParams(queryString);
-        const pluginParam = params.get('plugin');
-        if (pluginParam) {
-            pluginInfo = parsePluginString(pluginParam);
+    let credentials = address.slice(0, separator);
+    if (!wrapped) {
+        try {
+            credentials = decodeURIComponent(credentials);
+        } catch (error) {
+            if (error instanceof URIError) return null;
+            throw error;
+        }
+        // SIP002 leaves AEAD-2022 credentials in userinfo instead of wrapping them in Base64.
+        if (!/^(?:2022-blake3-[\w-]+|aes-[\w-]+|x?chacha20[\w-]*|rc4-md5|none|plain):/i.test(credentials)) {
+            credentials = tryDecodeBase64(credentials);
         }
     }
 
-    try {
-        let [base64, serverPart] = mainPart.split('@');
-        if (!serverPart) {
-            const decodedLegacy = base64ToBinary(mainPart);
-            const [methodAndPass, serverInfo] = decodedLegacy.split('@');
-            const [method, password] = methodAndPass.split(':');
-            const [server, server_port] = parseServer(serverInfo);
-            return createConfig(tag, server, server_port, method, password, pluginInfo);
-        }
-
-        let decodedParts = base64ToBinary(decodeURIComponent(base64)).split(':');
-        let method = decodedParts[0];
-        let password = decodedParts.slice(1).join(':');
-        let [server, server_port] = parseServer(serverPart);
-
-        return createConfig(tag, server, server_port, method, password, pluginInfo);
-    } catch (e) {
-        console.error('Failed to parse shadowsocks URL:', e);
-        return null;
-    }
+    const colon = credentials?.indexOf(':') ?? -1;
+    const { host, port } = parseServerInfo(address.slice(separator + 1));
+    if (colon <= 0 || !host || !port || port > 65535) return null;
+    const method = credentials.slice(0, colon);
+    const password = credentials.slice(colon + 1);
+    return createConfig(name, host, port, method, password, parsePluginString(params.plugin));
 }

@@ -1,14 +1,10 @@
-const normalize = (value) => typeof value === 'string' ? value.trim() : value;
-
 export function uniqueNames(names = []) {
     const seen = new Set();
     const result = [];
     names.forEach(name => {
-        if (typeof name !== 'string') return;
-        const normalized = normalize(name);
-        if (!normalized || seen.has(normalized)) return;
-        seen.add(normalized);
-        result.push(normalized);
+        if (typeof name !== 'string' || !name.trim() || seen.has(name)) return;
+        seen.add(name);
+        result.push(name);
     });
     return result;
 }

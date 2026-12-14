@@ -323,8 +323,9 @@ describe('Surge configuration output', () => {
         const input = yaml.dump({ proxies: [
             { name: 'WS-Host', headers: { Host: 'ws.example.test' } },
             { name: 'WS-Mixed', headers: { hOsT: 'mixed.example.test' } },
-            { name: 'WS-Empty', headers: { Host: '', Other: 'ignored' } },
-            { name: 'WS-Missing', headers: { Other: 'ignored' } }
+            { name: 'WS-Empty', headers: { Host: '', Other: 'kept' } },
+            { name: 'WS-Missing', headers: { Other: 'kept' } },
+            { name: 'WS-Blank', headers: { Host: '' } }
         ].map(({ name, headers }) => ({
             name, type, server: 'example.com', port: 443, network: 'ws', password: name,
             uuid: '00000000-0000-0000-0000-000000000000', 'ws-opts': { path: `/${name}`, headers }
@@ -337,8 +338,12 @@ describe('Surge configuration output', () => {
         for (const name of ['WS-Empty', 'WS-Missing']) {
             const line = lines.find(line => line.startsWith(`${name} =`));
             expect(line).toContain(`ws-path=/${name}`);
-            expect(line).not.toContain('ws-headers');
+            expect(line).toContain('ws-headers=Other:kept');
+            expect(line).not.toContain('Host:');
         }
+        const blank = lines.find(line => line.startsWith('WS-Blank ='));
+        expect(blank).toContain('ws-path=/WS-Blank');
+        expect(blank).not.toContain('ws-headers');
     });
 
     it('uses the first nonempty Host from a sing-box WebSocket headers array', async () => {

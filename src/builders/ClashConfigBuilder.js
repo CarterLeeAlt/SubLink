@@ -1,8 +1,8 @@
 import yaml from 'js-yaml';
 import { CLASH_CONFIG, generateRules, generateClashRuleSets, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
-import { deepCopy, groupProxiesByCountry, buildCountryNameFilter } from '../utils.js';
-import { addProxyWithDedup } from './helpers/proxyHelpers.js';
+import { deepCopy, groupProxiesByCountry, buildCountryNameFilter, normalizeHysteria2PortRanges } from '../utils.js';
+import { addProxyWithDedup, durationSeconds } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
 import { emitClashRules, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
 import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
@@ -33,7 +33,7 @@ const TROJAN_TRANSPORTS = ['tcp', 'ws', 'grpc'];
 const VLESS_TRANSPORTS = [...COMMON_TRANSPORTS, 'xhttp'];
 
 function assertMihomoConvertible(proxy) {
-    if (proxy.type === 'hysteria2' && (proxy.recv_window_conn !== undefined || proxy.fast_open !== undefined)) {
+    if (proxy.type === 'hysteria2' && (proxy.recv_window_conn !== undefined || proxy.fast_open === true)) {
         throw new InvalidConfigError('Hysteria2 recv_window_conn/fast-open URI options are not supported by the pinned Mihomo contract; use native current-format options');
     }
 
@@ -126,6 +126,8 @@ function toClashXhttpOpts({ type, extra, ...options }) {
 }
 
 export class ClashConfigBuilder extends BaseConfigBuilder {
+    proxyDetourField = 'dialer-proxy';
+
     constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = false) {
         if (!baseConfig) {
             baseConfig = CLASH_CONFIG;
@@ -205,6 +207,12 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         return [...new Set([...existingProviders, ...autoProviders])];
     }
 
+    hasSourceGroupDynamicMembers(group) {
+        const providerNames = this.getAllProviderNames();
+        return (Array.isArray(group.use) && group.use.some(name => providerNames.includes(name))) ||
+            hasMihomoDynamicMembers(group, { hasProviders: providerNames.length > 0 });
+    }
+
     getProxies() {
         return this.config.proxies || [];
     }
@@ -213,25 +221,18 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         return proxy.name;
     }
 
-    addCustomItems(customItems) {
-        const validItems = customItems.filter(item => item != null);
-        validItems.forEach((item) => {
-            // Run Mihomo contract validation even on untagged links so unsupported inputs cannot slip through silently.
-            const convertedProxy = this.convertProxy(item);
-            if (item.tag && convertedProxy) {
-                this.addProxyToConfig(convertedProxy);
-            }
-        });
-    }
-
     convertProxy(proxy) {
         if (proxy.type === 'mihomo-native') return deepCopy(proxy.node);
         assertMihomoConvertible(proxy);
         const transport = proxy.transport;
+        const identity = {
+            name: proxy.tag,
+            ...(typeof proxy.detour === 'string' && proxy.detour.trim() ? { 'dialer-proxy': proxy.detour } : {})
+        };
         switch (proxy.type) {
             case 'shadowsocks':
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: 'ss',
                     server: proxy.server,
                     port: proxy.server_port,
@@ -243,7 +244,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                 };
             case 'vmess':
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: proxy.type,
                     server: proxy.server,
                     port: proxy.server_port,
@@ -280,7 +281,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                 };
             case 'vless':
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: proxy.type,
                     server: proxy.server,
                     port: proxy.server_port,
@@ -308,26 +309,30 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     ...(proxy.packet_encoding ? { 'packet-encoding': proxy.packet_encoding } : {}),
                     'flow': proxy.flow ?? undefined,
                 };
-            case 'hysteria2':
+            case 'hysteria2': {
+                const ports = normalizeHysteria2PortRanges(proxy.ports ?? proxy.server_ports);
+                const hopInterval = durationSeconds(proxy.hop_interval);
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: proxy.type,
                     server: proxy.server,
-                    port: proxy.server_port,
-                    ...(proxy.ports ? { ports: proxy.ports } : {}),
+                    port: proxy.server_port ?? (ports ? Number(ports.split(/[-,]/, 1)[0]) : undefined),
+                    ...(ports ? { ports } : {}),
                     obfs: proxy.obfs?.type,
                     'obfs-password': proxy.obfs?.password,
                     password: proxy.password,
-                    up: proxy.up,
-                    down: proxy.down,
+                    up: proxy.up ?? proxy.up_mbps,
+                    down: proxy.down ?? proxy.down_mbps,
                     sni: proxy.tls?.server_name || '',
                     'skip-cert-verify': !!proxy.tls?.insecure,
-                    ...(proxy.hop_interval !== undefined ? { 'hop-interval': proxy.hop_interval } : {}),
+                    ...(proxy.tls?.cert_fingerprint ? { fingerprint: proxy.tls.cert_fingerprint } : {}),
+                    ...(hopInterval !== undefined ? { 'hop-interval': hopInterval } : {}),
                     ...(proxy.alpn || proxy.tls?.alpn ? { alpn: proxy.alpn || proxy.tls.alpn } : {}),
                 };
+            }
             case 'trojan':
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: proxy.type,
                     server: proxy.server,
                     port: proxy.server_port,
@@ -351,9 +356,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     'flow': proxy.flow ?? undefined,
                     udp: getClashUdpValue(proxy),
                 };
-            case 'tuic':
+            case 'tuic': {
+                const disableSni = proxy.tls?.disable_sni ?? proxy.disable_sni;
+                const reduceRtt = proxy.reduce_rtt ?? proxy.zero_rtt_handshake ?? proxy.zero_rtt;
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: proxy.type,
                     server: proxy.server,
                     port: proxy.server_port,
@@ -361,20 +368,20 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     password: proxy.password,
                     'congestion-controller': proxy.congestion_control,
                     'skip-cert-verify': !!proxy.tls?.insecure,
-                    ...(proxy.disable_sni !== undefined ? { 'disable-sni': proxy.disable_sni } : {}),
+                    ...(disableSni !== undefined ? { 'disable-sni': disableSni } : {}),
                     ...(proxy.tls?.alpn ? { alpn: proxy.tls.alpn } : {}),
                     'sni': proxy.tls?.server_name,
                     'udp-relay-mode': proxy.udp_relay_mode || 'native',
-                    ...(proxy.zero_rtt !== undefined ? { 'zero-rtt': proxy.zero_rtt } : {}),
-                    ...(proxy.reduce_rtt !== undefined ? { 'reduce-rtt': proxy.reduce_rtt } : {}),
+                    ...(reduceRtt !== undefined ? { 'reduce-rtt': reduceRtt } : {}),
                     ...(proxy.fast_open !== undefined ? { 'fast-open': proxy.fast_open } : {}),
                 };
+            }
             case 'anytls': {
-                const idleSessionCheckInterval = proxy['idle-session-check-interval'] ?? proxy.idle_session_check_interval;
-                const idleSessionTimeout = proxy['idle-session-timeout'] ?? proxy.idle_session_timeout;
+                const idleSessionCheckInterval = durationSeconds(proxy['idle-session-check-interval'] ?? proxy.idle_session_check_interval);
+                const idleSessionTimeout = durationSeconds(proxy['idle-session-timeout'] ?? proxy.idle_session_timeout);
                 const minIdleSession = proxy['min-idle-session'] ?? proxy.min_idle_session;
                 return {
-                    name: proxy.tag,
+                    ...identity,
                     type: 'anytls',
                     server: proxy.server,
                     port: proxy.server_port,
@@ -396,7 +403,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
 
     addProxyToConfig(proxy) {
         this.config.proxies = this.config.proxies || [];
-        addProxyWithDedup(this.config.proxies, proxy, {
+        return addProxyWithDedup(this.config.proxies, proxy, {
             getName: (item) => item?.name,
             setName: (item, name) => {
                 if (item) item.name = name;
@@ -474,9 +481,9 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         this.config['proxy-groups'].unshift(group);
     }
 
-    buildSelectGroupMembers(proxyList = []) {
+    buildSelectGroupMembers(proxyList = [], groupName) {
         return buildSelectorMembers({
-            proxyList,
+            proxyList: groupName ? this.filterCyclicGroupMembers(groupName, proxyList) : proxyList,
             translator: this.t,
             groupByCountry: this.groupByCountry,
             manualGroupName: this.manualGroupName,
@@ -490,7 +497,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             if (outbound !== this.t('outboundNames.Node Select')) {
                 const name = this.t(`outboundNames.${outbound}`);
                 if (!this.hasProxyGroup(name)) {
-                    let proxies = this.buildSelectGroupMembers(proxyList);
+                    let proxies = this.buildSelectGroupMembers(proxyList, name);
                     // For rules that should default to DIRECT, move DIRECT to the front
                     if (DIRECT_DEFAULT_RULES.has(outbound)) {
                         proxies = ['DIRECT', ...proxies.filter(p => p !== 'DIRECT')];
@@ -511,38 +518,30 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         });
     }
 
+    getCustomRuleGroupNames() {
+        return super.getCustomRuleGroupNames().map(name => this.t(`outboundNames.${name}`));
+    }
+
     addCustomRuleGroups(proxyList) {
-        if (Array.isArray(this.customRules)) {
-            this.customRules.forEach(rule => {
-                if (!rule?.name || rule.name === 'DIRECT' || rule.name === 'REJECT') return;
-                const name = this.t(`outboundNames.${rule.name}`);
-                if (!this.hasProxyGroup(name)) {
-                    const proxies = buildCustomRuleMembers({
-                        proxyList,
-                        translator: this.t,
-                        manualGroupName: this.manualGroupName,
-                        includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
-                    });
-                    const group = {
-                        type: "select",
-                        name,
-                        proxies
-                    };
-                    // Add 'use' field if we have proxy-providers
-                    const providerNames = this.getAllProviderNames();
-                    if (providerNames.length > 0) {
-                        group.use = providerNames;
-                    }
-                    this.config['proxy-groups'].push(group);
-                }
+        for (const name of this.getCustomRuleGroupNames()) {
+            if (this.hasProxyGroup(name)) continue;
+            const proxies = buildCustomRuleMembers({
+                proxyList: this.filterCyclicGroupMembers(name, proxyList),
+                translator: this.t,
+                manualGroupName: this.manualGroupName,
+                includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
             });
+            const group = { type: 'select', name, proxies };
+            const providerNames = this.getAllProviderNames();
+            if (providerNames.length > 0) group.use = providerNames;
+            this.config['proxy-groups'].push(group);
         }
     }
 
     addFallBackGroup(proxyList) {
         const name = this.t('outboundNames.Fall Back');
         if (this.hasProxyGroup(name)) return;
-        const proxies = this.buildSelectGroupMembers(proxyList);
+        const proxies = this.buildSelectGroupMembers(proxyList, name);
         const group = {
             type: "select",
             name,
@@ -599,37 +598,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             }
         }
 
-        const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b));
-        const countryGroupNames = [];
-
-        countries.forEach(country => {
-            const { emoji, name, aliases, proxies } = countryGroups[country];
-            const groupName = `${emoji} ${name}`;
-            const norm = normalizeGroupName(groupName);
-            if (!existingNames.has(norm)) {
-                const group = {
-                    name: groupName,
-                    type: 'url-test',
-                    proxies: proxies,
-                    url: 'https://www.gstatic.com/generate_204',
-                    interval: 300,
-                    lazy: false
-                };
-                // Add 'use' field if we have proxy-providers, narrowed to this
-                // country so provider members don't leak into every group
-                if (providerNames.length > 0) {
-                    group.use = providerNames;
-                    const filter = buildCountryNameFilter({ emoji, aliases });
-                    if (filter) {
-                        group.filter = filter;
-                    }
-                }
-                this.config['proxy-groups'].push(group);
-                existingNames.add(norm);
-            }
-            countryGroupNames.push(groupName);
-        });
-
+        const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b)).map(country => countryGroups[country]);
+        const countryGroupNames = countries.map(({ emoji, name }) => `${emoji} ${name}`);
         const nodeSelectGroup = this.config['proxy-groups'].find(g => g && g.name === this.t('outboundNames.Node Select'));
         if (nodeSelectGroup) {
             const providerOnly = providerNames.length > 0 && proxies.length === 0;
@@ -649,6 +619,37 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                 });
             }
         }
+
+        const groups = this.config['proxy-groups'];
+        const { graph, droppedGroups } = this.addCountryUserGroupDependencies(buildGroupMemberGraph(groups), groups, existingNames, countryGroupNames);
+
+        countries.forEach(({ emoji, aliases, proxies }, index) => {
+            const groupName = countryGroupNames[index];
+            const norm = normalizeGroupName(groupName);
+            if (!existingNames.has(norm)) {
+                const members = this.selectCountryGroupMembers(graph, groupName, proxies, droppedGroups);
+                const group = {
+                    name: groupName,
+                    type: 'url-test',
+                    proxies: members.length === 0 && providerNames.length === 0 ? ['DIRECT'] : members,
+                    url: 'https://www.gstatic.com/generate_204',
+                    interval: 300,
+                    lazy: false
+                };
+                // Add 'use' field if we have proxy-providers, narrowed to this
+                // country so provider members don't leak into every group
+                if (providerNames.length > 0) {
+                    group.use = providerNames;
+                    const filter = buildCountryNameFilter({ emoji, aliases });
+                    if (filter) {
+                        group.filter = filter;
+                    }
+                }
+                this.config['proxy-groups'].push(group);
+                existingNames.add(norm);
+            }
+        });
+
         this.countryGroupNames = countryGroupNames;
         this.manualGroupName = manualGroupName;
     }
@@ -658,17 +659,17 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
      * Handles same-name groups by merging proxies/use fields and preserving user settings
      * @param {Array} userGroups - User-defined proxy groups from input config
      */
-    mergeUserProxyGroups(userGroups) {
-        if (!Array.isArray(userGroups)) return;
+    mergeUserProxyGroups(userGroups, { groups = this.config['proxy-groups'], graph } = {}) {
+        if (!userGroups?.length) return;
 
         const proxyList = this.getProxyList();
         const allProviderNames = new Set(this.getAllProviderNames());
 
         const normalizeRef = name => typeof name === 'string' ? name.trim() : undefined;
-        const groupNames = (this.config['proxy-groups'] || []).map(group => group?.name);
+        const groupNames = groups.map(group => group?.name);
         const validRefs = new Set(['DIRECT', 'REJECT', ...proxyList, ...groupNames].map(normalizeRef).filter(Boolean));
         const isValidProxyRef = name => validRefs.has(normalizeRef(name));
-        const graph = buildGroupMemberGraph(this.config['proxy-groups']);
+        graph ??= this.addProxyDependencies(buildGroupMemberGraph(groups));
         const getMembers = group => Array.isArray(group.proxies) ? group.proxies : [];
         const getProviders = group => Array.isArray(group.use) ? group.use : [];
         const dynamicOpts = { hasProxies: proxyList.length > 0, hasProviders: allProviderNames.size > 0 };
@@ -692,14 +693,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             const validProxies = addCycleFreeMembers(graph, userGroup.name, getMembers(userGroup).filter(isValidProxyRef));
             const validProviders = getProviders(userGroup).filter(provider => allProviderNames.has(provider));
 
-            const existingIndex = findGroupIndexByName(
-                this.config['proxy-groups'],
-                userGroup.name
-            );
+            const existingIndex = findGroupIndexByName(groups, userGroup.name);
 
             if (existingIndex >= 0) {
                 // Merge with existing system group
-                const existing = this.config['proxy-groups'][existingIndex];
+                const existing = groups[existingIndex];
 
                 // Merge 'use' field (provider references)
                 if (validProviders.length > 0) {
@@ -717,6 +715,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     ])];
                 }
 
+                if (userGroup.type === 'fallback') existing.type = 'fallback';
                 // Preserve user's custom settings (url, interval)
                 if (userGroup.url) existing.url = userGroup.url;
                 if (typeof userGroup.interval === 'number') existing.interval = userGroup.interval;
@@ -733,10 +732,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     getMembers(userGroup).length === 0 && getProviders(userGroup).length === 0 &&
                     !hasSurgeDynamicMembers(userGroup) && !hasMihomoDynamicMembers(userGroup, dynamicOpts);
                 if (validProxies.length > 0 || validProviders.length > 0 || hasMihomoDynamicMembers(newGroup, dynamicOpts) || declaredEmptyTestGroup) {
-                    this.config['proxy-groups'].push(newGroup);
+                    groups.push(newGroup);
                 }
             }
         });
+        return graph;
     }
 
     /**
@@ -745,12 +745,15 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
      * instead of masking the upstream merge/parsing problem.
      */
     validateProxyGroups() {
+        const relay = [...(this.pendingUserProxyGroups ?? []), ...(this.config['proxy-groups'] ?? [])]
+            .find(group => group?.type === 'relay');
+        if (relay) throw new InvalidConfigError(`Invalid proxy group "${relay.name}": type "relay" is unsupported by Mihomo`);
         const dynamicOpts = {
             hasProxies: this.getProxies().length > 0,
             hasProviders: this.getAllProviderNames().length > 0
         };
         (this.config['proxy-groups'] || []).forEach(group => {
-            const requiresMembers = ['select', 'url-test', 'fallback', 'load-balance', 'relay'].includes(group?.type);
+            const requiresMembers = ['select', 'url-test', 'fallback', 'load-balance'].includes(group?.type);
             if (!requiresMembers) {
                 return;
             }

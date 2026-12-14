@@ -1,8 +1,9 @@
 import { ProxyParser } from '../parsers/index.js';
-import { createStableProviderName, deepCopy, tryDecodeSubscriptionLines, decodeBase64 } from '../utils.js';
+import { createStableProviderName, deepCopy, groupProxiesByCountry, tryDecodeBase64, tryDecodeSubscriptionLines } from '../utils.js';
 import { createTranslator } from '../i18n/index.js';
 import { generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
 import { InvalidConfigError } from '../services/errors.js';
+import { addCycleFreeMembers, normalizeGroupName } from './helpers/groupNameUtils.js';
 
 export class BaseConfigBuilder {
     constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = false) {
@@ -22,6 +23,8 @@ export class BaseConfigBuilder {
         this.subscriptionUserinfo = undefined;
         this.strictInput = false;
         this.subscriptionTarget = null;
+        this.proxySources = new WeakMap();
+        this.configSources = [];
     }
 
     async build() {
@@ -34,6 +37,24 @@ export class BaseConfigBuilder {
     async parseCustomItems() {
         const input = this.inputString || '';
         const parsedItems = [];
+        const addItem = (item, source) => {
+            this.proxySources.set(item, source);
+            parsedItems.push(item);
+        };
+        const addConfig = (result) => {
+            const source = { type: result.type, droppedNames: new Set(result.droppedNames) };
+            this.configSources.push(source);
+            if (result.type !== this.getSupportedConfigFormat()) {
+                for (const outbound of result.config?.__directOutbounds ?? []) {
+                    if (outbound.tag !== 'DIRECT') source.droppedNames.add(outbound.tag);
+                }
+            }
+            this.applyConfigOverrides(result.config, result.type, source);
+            for (const proxy of result.proxies ?? []) {
+                if (proxy?.tag) addItem(proxy, source);
+            }
+            return parsedItems.length > 0 || Object.keys(result.config?.['proxy-providers'] || {}).length > 0;
+        };
 
         // Import the content parser for direct input parsing
         const { parseSubscriptionContent } = await import('../parsers/subscription/subscriptionContentParser.js');
@@ -42,50 +63,26 @@ export class BaseConfigBuilder {
         const parseOptions = { target: this.subscriptionTarget };
         const linkOptions = { strict: this.strictInput };
         const directResult = parseSubscriptionContent(input, parseOptions);
-        if (directResult && typeof directResult === 'object' && directResult.type) {
-            // It's a parsed config (singboxConfig or yamlConfig)
-            if (directResult.config) {
-                this.applyConfigOverrides(directResult.config, directResult.type);
-            }
-            if (Array.isArray(directResult.proxies)) {
-                for (const proxy of directResult.proxies) {
-                    if (proxy && proxy.tag) {
-                        parsedItems.push(proxy);
-                    }
-                }
-                if (parsedItems.length > 0 || Object.keys(directResult.config?.['proxy-providers'] || {}).length) return parsedItems;
-            }
-        }
+        if (directResult?.type && addConfig(directResult)) return parsedItems;
 
-        // If direct parsing didn't work, check for Base64 encoded content
-        const isBase64Like = /^[A-Za-z0-9+/=\r\n]+$/.test(input) && input.replace(/[\r\n]/g, '').length % 4 === 0;
-        if (isBase64Like) {
-            try {
-                const sanitized = input.replace(/\s+/g, '');
-                const decodedWhole = decodeBase64(sanitized);
-                if (typeof decodedWhole === 'string') {
-                    const decodedResult = parseSubscriptionContent(decodedWhole, parseOptions);
-                    if (decodedResult && typeof decodedResult === 'object' && decodedResult.type) {
-                        if (decodedResult.config) {
-                            this.applyConfigOverrides(decodedResult.config, decodedResult.type);
-                        }
-                        if (Array.isArray(decodedResult.proxies)) {
-                            for (const proxy of decodedResult.proxies) {
-                                if (proxy && proxy.tag) {
-                                    parsedItems.push(proxy);
-                                }
-                            }
-                            if (parsedItems.length > 0 || Object.keys(decodedResult.config?.['proxy-providers'] || {}).length) return parsedItems;
-                        }
-                    }
+        const decodedResult = parseSubscriptionContent(tryDecodeBase64(input), parseOptions);
+        if (decodedResult?.type && addConfig(decodedResult)) return parsedItems;
+
+        const addList = async (items, source, invalidInput) => {
+            for (const item of items) {
+                if (item?.tag) {
+                    addItem(item, source);
+                } else if (typeof item === 'string') {
+                    const proxy = await ProxyParser.parse(item, this.userAgent, linkOptions);
+                    if (proxy) addItem(proxy, source);
+                    else if (this.strictInput) throw new InvalidConfigError(invalidInput);
                 }
-            } catch (error) {
-                if (this.strictInput) throw error;
             }
-        }
+        };
 
         // Otherwise, line-by-line processing (URLs, subscription content, remote lists, etc.)
         const urls = input.split('\n').filter(url => url.trim() !== '');
+        let uriSource = {};
         for (const url of urls) {
             let processedUrls = tryDecodeSubscriptionLines(url);
             if (!Array.isArray(processedUrls)) {
@@ -96,7 +93,8 @@ export class BaseConfigBuilder {
                 const trimmedUrl = typeof processedUrl === 'string' ? processedUrl.trim() : '';
 
                 // Check if it's an HTTP(S) URL - may use as provider if format matches
-                if (trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://')) {
+                if (/^https?:\/\//i.test(trimmedUrl)) {
+                    uriSource = {};
                     const { fetchSubscriptionWithFormat } = await import('../parsers/subscription/httpSubscriptionFetcher.js');
 
                     try {
@@ -123,31 +121,10 @@ export class BaseConfigBuilder {
                             if (this.strictInput && Array.isArray(result) && result.length === 0) {
                                 throw new InvalidConfigError('Upstream subscription has no valid nodes');
                             }
-                            if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
-                                if (result.config) {
-                                    this.applyConfigOverrides(result.config, result.type);
-                                }
-                                if (Array.isArray(result.proxies)) {
-                                    result.proxies.forEach(proxy => {
-                                        if (proxy && typeof proxy === 'object' && proxy.tag) {
-                                            parsedItems.push(proxy);
-                                        }
-                                    });
-                                }
-                                continue;
-                            }
-                            // Handle array of URIs or other formats
-                            if (Array.isArray(result)) {
-                                for (const item of result) {
-                                    if (item && typeof item === 'object' && item.tag) {
-                                        parsedItems.push(item);
-                                    } else if (typeof item === 'string') {
-                                        const subResult = await ProxyParser.parse(item, this.userAgent, linkOptions);
-                                        if (subResult) {
-                                            parsedItems.push(subResult);
-                                        } else if (this.strictInput) throw new InvalidConfigError('Unsupported node in upstream subscription');
-                                    }
-                                }
+                            if (result?.type) {
+                                addConfig(result);
+                            } else if (Array.isArray(result)) {
+                                await addList(result, {}, 'Unsupported node in upstream subscription');
                             }
                         }
                     } catch (error) {
@@ -161,32 +138,13 @@ export class BaseConfigBuilder {
                 const result = await ProxyParser.parse(processedUrl, this.userAgent, linkOptions);
                 if (!result && this.strictInput) throw new InvalidConfigError('Unsupported or invalid subscription input');
                 // Handle yamlConfig, singboxConfig, and surgeConfig types (they have the same structure)
-                if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
-                    if (result.config) {
-                        this.applyConfigOverrides(result.config, result.type);
-                    }
-                    if (Array.isArray(result.proxies)) {
-                        result.proxies.forEach(proxy => {
-                            if (proxy && typeof proxy === 'object' && proxy.tag) {
-                                parsedItems.push(proxy);
-                            }
-                        });
-                    }
-                    continue;
-                }
-                if (Array.isArray(result)) {
-                    for (const item of result) {
-                        if (item && typeof item === 'object' && item.tag) {
-                            parsedItems.push(item);
-                        } else if (typeof item === 'string') {
-                            const subResult = await ProxyParser.parse(item, this.userAgent, linkOptions);
-                            if (subResult) {
-                                parsedItems.push(subResult);
-                            } else if (this.strictInput) throw new InvalidConfigError('Unsupported node in subscription input');
-                        }
-                    }
+                if (Array.isArray(result?.proxies)) {
+                    addConfig(result);
+                    uriSource = {};
+                } else if (Array.isArray(result)) {
+                    await addList(result, uriSource, 'Unsupported node in subscription input');
                 } else if (result) {
-                    parsedItems.push(result);
+                    addItem(result, uriSource);
                 }
             }
         }
@@ -265,7 +223,7 @@ export class BaseConfigBuilder {
         return null;
     }
 
-    applyConfigOverrides(overrides, sourceType = null) {
+    applyConfigOverrides(overrides, sourceType = null, source) {
         if (!overrides || typeof overrides !== 'object') {
             return;
         }
@@ -274,6 +232,7 @@ export class BaseConfigBuilder {
         if (Array.isArray(overrides['proxy-groups'])) {
             this.pendingUserProxyGroups ??= [];
             this.pendingUserProxyGroups.push(...overrides['proxy-groups']);
+            if (source) source.groups = overrides['proxy-groups'];
         }
         if (sourceType != null && sourceType !== this.getSupportedConfigFormat()) return;
 
@@ -292,7 +251,7 @@ export class BaseConfigBuilder {
                 delete this.config[key];
                 this.appliedOverrideKeys.add(key);
             } else if (key === 'dns' && value && typeof value === 'object' && !Array.isArray(value)) {
-                this.config[key] = this.mergeDnsConfig(this.config[key], value);
+                this.config[key] = this.mergeDnsConfig(this.config[key], value, source);
                 this.appliedOverrideKeys.add(key);
             } else {
                 this.config[key] = deepCopy(value);
@@ -369,6 +328,20 @@ export class BaseConfigBuilder {
         return outbounds;
     }
 
+    getCustomRuleGroupNames() {
+        return (Array.isArray(this.customRules) ? this.customRules : [])
+            .map(rule => rule?.name)
+            .filter(name => typeof name === 'string' && name.trim() && !['DIRECT', 'REJECT'].includes(name));
+    }
+
+    getRuleGroupNames() {
+        return [
+            ...this.getOutboundsList().map(rule => this.t(`outboundNames.${rule}`)),
+            ...this.getCustomRuleGroupNames(),
+            this.t('outboundNames.Fall Back')
+        ];
+    }
+
     getProxyList() {
         return this.getProxies().map(proxy => this.getProxyName(proxy));
     }
@@ -414,15 +387,238 @@ export class BaseConfigBuilder {
     }
 
     addCustomItems(customItems) {
-        const validItems = customItems.filter(item => item != null);
-        validItems.forEach(item => {
-            if (item?.tag) {
-                const convertedProxy = this.convertProxy(item);
-                if (convertedProxy) {
-                    this.addProxyToConfig(convertedProxy);
+        const defaultSource = {};
+        const batches = new Map();
+        for (const source of this.configSources) {
+            if (source.droppedNames?.size) batches.set(source, []);
+        }
+        for (const item of customItems) {
+            if (!item) continue;
+            const source = this.proxySources.get(item) ?? defaultSource;
+            const proxy = this.convertProxy(item, source.type);
+            if (!item.tag) continue;
+            if (!batches.has(source)) batches.set(source, []);
+            if (!proxy) {
+                (source.droppedNames ??= new Set()).add(item.tag);
+                this.skipProxy(item.tag, item.type);
+                continue;
+            }
+            batches.get(source).push(proxy);
+        }
+
+        const batchEntries = [...batches.entries()];
+        for (let batchIndex = 0; batchIndex < batchEntries.length; batchIndex++) {
+            const [source, converted] = batchEntries[batchIndex];
+            const otherProxyNames = [
+                ...this.getProxyList(),
+                ...batchEntries.slice(batchIndex + 1).flatMap(([, list]) => list.map(proxy => this.getProxyName(proxy)))
+            ];
+            const proxies = this.pruneSourceChains(converted, source, otherProxyNames);
+            const byName = new Map(proxies.map(proxy => [this.getProxyName(proxy), proxy]));
+            const renameMap = new Map();
+            const resolveName = name => renameMap.get(name) ?? name;
+            const visited = new Set();
+            const added = new Map();
+            const add = proxy => {
+                if (visited.has(proxy)) return;
+                visited.add(proxy);
+                const detour = this.getProxyDetour(proxy);
+                const target = byName.get(detour);
+                // Resolve the entry first; equal exit settings can still dial through different entries.
+                if (target) add(target);
+                const resolvedDetour = resolveName(detour);
+                const result = this.addProxyToConfig(this.rewriteProxyDetour(proxy, resolvedDetour));
+                if (result.originalName && result.finalName && result.originalName !== result.finalName) {
+                    renameMap.set(result.originalName, result.finalName);
+                }
+                if (result.action !== 'deduped') added.set(proxy, { index: added.size, detour });
+            };
+            // Keep the first definition of an entry even if an exit appears earlier and references its alias.
+            for (const proxy of proxies) {
+                if (!this.getProxyDetour(proxy)) add(proxy);
+            }
+            proxies.forEach(add);
+
+            // Restore subscription order because the first selector member can be its default.
+            if (added.size > 0) {
+                const collection = this.getProxyCollection();
+                const offset = collection.length - added.size;
+                const appended = collection.slice(offset);
+                let index = offset;
+                for (const proxy of proxies) {
+                    const entry = added.get(proxy);
+                    if (!entry) continue;
+                    collection[index++] = this.rewriteProxyDetour(appended[entry.index], resolveName(entry.detour));
                 }
             }
-        });
+            if (renameMap.size > 0) this.rewriteSourceReferences(source, resolveName);
+        }
+    }
+
+    pruneSourceChains(proxies, source, otherProxyNames = []) {
+        if (!source.droppedNames?.size) return proxies;
+        const normalizeName = name => this.normalizeSourceProxyName(name);
+        const dropped = new Set([...source.droppedNames].map(normalizeName));
+        let groups = source.groups ?? [];
+        const systemNames = new Set([
+            'DIRECT', 'REJECT', ...['Node Select', 'Auto Select', 'Manual Switch'].map(name => this.t(`outboundNames.${name}`)),
+            ...this.getRuleGroupNames()
+        ].map(normalizeName));
+        const hasSystemCountryGroup = normalized => {
+            if (!this.groupByCountry) return false;
+            const countryGroups = groupProxiesByCountry(
+                [...proxies.map(proxy => this.getProxyName(proxy)), ...otherProxyNames, ...this.providerNodeNames],
+                { getName: name => name }
+            );
+            return Object.values(countryGroups).some(({ emoji, name }) => normalizeName(`${emoji} ${name}`) === normalized);
+        };
+        // A surviving definition in this subscription takes precedence over a skipped duplicate.
+        const nameCounts = new Map();
+        const names = [...proxies.map(proxy => this.getProxyName(proxy)), ...groups.map(group => group?.name)];
+        for (const name of names.filter(Boolean)) {
+            const normalized = normalizeName(name);
+            nameCounts.set(normalized, (nameCounts.get(normalized) ?? 0) + 1);
+            dropped.delete(normalized);
+        }
+        const dropName = name => {
+            const normalized = normalizeName(name);
+            const remaining = nameCounts.get(normalized) - 1;
+            nameCounts.set(normalized, remaining);
+            if (remaining === 0 && !systemNames.has(normalized) && !hasSystemCountryGroup(normalized)) dropped.add(normalized);
+        };
+        const isDropped = name => name && dropped.has(normalizeName(name));
+        const removedGroups = new Set();
+
+        let changed;
+        do {
+            changed = false;
+            proxies = proxies.filter(proxy => {
+                if (!isDropped(this.getProxyDetour(proxy))) return true;
+                dropName(this.getProxyName(proxy));
+                changed = true;
+                return false;
+            });
+            groups = groups.filter(group => {
+                if (!group?.name) return true;
+                const { hadStaticMembers, hasStaticMembers } = this.pruneSourceGroupMembers(group, isDropped);
+                if (!hadStaticMembers || hasStaticMembers || this.hasSourceGroupDynamicMembers(group)) return true;
+                dropName(group.name);
+                removedGroups.add(group);
+                changed = true;
+                return false;
+            });
+        } while (changed);
+
+        if (removedGroups.size > 0) {
+            source.groups = groups;
+            this.pendingUserProxyGroups = this.pendingUserProxyGroups.filter(group => !removedGroups.has(group));
+        }
+        for (const name of dropped) this.skipProxy(name);
+        return proxies;
+    }
+
+    pruneSourceGroupMembers(group, isDropped) {
+        const members = Array.isArray(group.proxies) ? group.proxies : [];
+        const remaining = members.filter(name => !isDropped(name));
+        if (remaining.length !== members.length) group.proxies = remaining;
+        return { hadStaticMembers: members.length > 0, hasStaticMembers: remaining.length > 0 };
+    }
+
+    hasSourceGroupDynamicMembers() {
+        return false;
+    }
+
+    normalizeSourceProxyName(name) {
+        return name;
+    }
+
+    getProxyCollection() {
+        return this.getProxies();
+    }
+
+    skipProxy() {}
+
+    getProxyDetour(proxy) {
+        return proxy?.[this.proxyDetourField];
+    }
+
+    rewriteProxyDetour(proxy, detour) {
+        if (detour && detour !== this.getProxyDetour(proxy)) proxy[this.proxyDetourField] = detour;
+        return proxy;
+    }
+
+    rewriteSourceReferences(source, resolveName) {
+        for (const group of source.groups ?? []) {
+            if (Array.isArray(group?.proxies)) group.proxies = group.proxies.map(resolveName);
+        }
+    }
+
+    addProxyDependencies(graph) {
+        for (const proxy of this.getProxies()) {
+            const detour = this.getProxyDetour(proxy);
+            if (!detour) continue;
+            const name = normalizeGroupName(this.getProxyName(proxy));
+            if (!graph.has(name)) graph.set(name, new Set());
+            graph.get(name).add(normalizeGroupName(detour));
+        }
+        return graph;
+    }
+
+    addCountryRuleDependencies(graph, existingNames, countryGroupNames) {
+        // Rule selectors are emitted after country groups, but will also contain them.
+        const reservedNames = new Set([...existingNames, ...countryGroupNames.map(normalizeGroupName)]);
+        const proxies = [this.t('outboundNames.Node Select'), ...countryGroupNames];
+        const dependencies = proxies.map(normalizeGroupName);
+        const ruleGroups = [];
+        for (const name of this.getRuleGroupNames()) {
+            const normalized = normalizeGroupName(name);
+            if (reservedNames.has(normalized)) continue;
+            reservedNames.add(normalized);
+            graph.set(normalized, new Set([...(graph.get(normalized) ?? []), ...dependencies]));
+            ruleGroups.push({ name, proxies });
+        }
+        return ruleGroups;
+    }
+
+    filterCyclicGroupMembers(groupName, candidates) {
+        return addCycleFreeMembers(this.addProxyDependencies(new Map()), groupName, candidates);
+    }
+
+    addCountryUserGroupDependencies(graph, groups, existingNames, countryGroupNames, createGroup = group => ({ ...group, type: 'select' })) {
+        this.addProxyDependencies(graph);
+        const ruleGroups = this.addCountryRuleDependencies(graph, existingNames, countryGroupNames);
+        // Country groups need the same valid references and merge order as the final output.
+        const futureGroups = countryGroupNames.filter(name => !existingNames.has(normalizeGroupName(name)))
+            .map(name => ({ name, proxies: [] }));
+        const previewGroups = [
+            ...groups.map(group => group && typeof group === 'object' ? { ...group } : group),
+            ...[...futureGroups, ...ruleGroups].map(createGroup)
+        ];
+        const previewGraph = this.mergeUserProxyGroups(this.pendingUserProxyGroups ?? [], { groups: previewGroups, graph }) ?? graph;
+        const survivingGroups = new Set(previewGroups.map(group => normalizeGroupName(
+            typeof group === 'string' ? group.split('=')[0] : (group?.name ?? group?.tag)
+        )).filter(Boolean));
+        const droppedGroups = new Set((this.pendingUserProxyGroups ?? [])
+            .map(group => normalizeGroupName(group?.name))
+            .filter(name => name && !survivingGroups.has(name)));
+        return { graph: previewGraph, droppedGroups };
+    }
+
+    selectCountryGroupMembers(graph, groupName, candidates, droppedGroups = new Set()) {
+        const reachesDropped = candidate => {
+            if (!droppedGroups.size) return false;
+            const pending = [normalizeGroupName(candidate)];
+            const visited = new Set();
+            while (pending.length > 0) {
+                const current = pending.pop();
+                if (droppedGroups.has(current)) return true;
+                if (visited.has(current)) continue;
+                visited.add(current);
+                for (const target of graph.get(current) ?? []) pending.push(target);
+            }
+            return false;
+        };
+        return addCycleFreeMembers(graph, groupName, candidates.filter(candidate => !reachesDropped(candidate)));
     }
 
     addSelectors() {
@@ -439,9 +635,7 @@ export class BaseConfigBuilder {
         this.addFallBackGroup(proxyList);
 
         // Merge user-defined proxy-groups after system groups are created
-        if (this.pendingUserProxyGroups && this.pendingUserProxyGroups.length > 0) {
-            this.mergeUserProxyGroups(this.pendingUserProxyGroups);
-        }
+        this.mergeUserProxyGroups(this.pendingUserProxyGroups ?? []);
     }
 
     /**

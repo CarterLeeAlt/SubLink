@@ -1,10 +1,15 @@
 import yaml from 'js-yaml';
-import { deepCopy } from '../../utils.js';
+import { deepCopy, tryDecodeBase64 } from '../../utils.js';
 import { convertYamlProxyToObject } from '../convertYamlProxyToObject.js';
 import { convertSurgeProxyToObject } from '../convertSurgeProxyToObject.js';
-import { convertSurgeIniToJson } from '../../utils/surgeConfigParser.js';
+import { convertSurgeIniToJson, splitSurgeParts } from '../../utils/surgeConfigParser.js';
 import { InvalidConfigError } from '../../services/errors.js';
 import { parsePluginString } from '../protocols/shadowsocksParser.js';
+
+export function hasClashProxyProviders(parsed) {
+    const providers = parsed?.['proxy-providers'];
+    return providers != null && typeof providers === 'object' && !Array.isArray(providers);
+}
 
 const MIHOMO_TYPES = new Set(['ss', 'ssr', 'socks5', 'http', 'vmess', 'vless', 'snell', 'trojan', 'hysteria', 'hysteria2', 'wireguard', 'tuic', 'shadowquic', 'gost-relay', 'direct', 'dns', 'reject', 'rematch', 'ssh', 'mieru', 'anytls', 'sudoku', 'masque', 'trusttunnel', 'openvpn', 'tailscale', 'zerotier', 'easytier']);
 
@@ -45,11 +50,12 @@ export function parseSingboxJson(content) {
             const aliasDirectTags = new Set(parsed.outbounds
                 .filter(outbound => isEmptyDirectOutbound(outbound) && typeof outbound.tag === 'string' && outbound.tag !== 'DIRECT')
                 .map(outbound => outbound.tag));
-            const proxies = parsed.outbounds.filter(o =>
+            const proxyOutbounds = parsed.outbounds.filter(o =>
                 o && typeof o === 'object' &&
                 o.server && o.type &&
                 !SINGBOX_NON_PROXY_TYPES.has(o.type)
-            ).map(normalizeSingboxOutbound);
+            );
+            const proxies = proxyOutbounds.map(normalizeSingboxOutbound);
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
                 const directOutbounds = configOverrides.outbounds.filter(outbound => outbound?.type === 'direct' && !isEmptyDirectOutbound(outbound));
@@ -58,8 +64,8 @@ export function parseSingboxJson(content) {
                 if (directOutbounds.length > 0) configOverrides.__directOutbounds = directOutbounds;
 
                 // Extract selector/urltest outbounds and convert to Clash proxy-groups format
-                const proxyGroups = parsed.outbounds
-                    .filter(o => o && SINGBOX_GROUP_TYPES.has(o.type))
+                const groupOutbounds = parsed.outbounds.filter(o => o && SINGBOX_GROUP_TYPES.has(o.type));
+                const proxyGroups = groupOutbounds
                     .map(o => convertSingboxGroupToClashFormat(o))
                     .filter(g => g != null);
 
@@ -91,9 +97,13 @@ export function parseSingboxJson(content) {
                     directOutbounds.forEach(outbound => rewrite(outbound, 'detour'));
                 }
 
+                const retained = new Set([...proxyOutbounds, ...groupOutbounds]);
+                const droppedNames = parsed.outbounds.filter(outbound => outbound?.tag && !retained.has(outbound) &&
+                    outbound.type !== 'direct').map(outbound => outbound.tag);
                 return {
                     type: 'singboxConfig',
                     proxies,
+                    ...(droppedNames.length > 0 ? { droppedNames } : {}),
                     config: Object.keys(configOverrides).length > 0 ? configOverrides : null
                 };
             }
@@ -165,9 +175,17 @@ function parseInterval(interval) {
  * @returns {object|null} - Parsed result or null if not Clash format
  */
 export function parseClashYaml(content, { target } = {}) {
+    let parsed;
+    try {
+        parsed = yaml.load(content);
+        if (typeof parsed === 'string') {
+            const decoded = tryDecodeBase64(content);
+            if (decoded !== undefined) parsed = yaml.load(decoded);
+        }
+    } catch {
+        return null;
+    }
     if (target === 'mihomo') {
-        let parsed;
-        try { parsed = yaml.load(content); } catch { return null; }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || (!('proxies' in parsed) && !('proxy-providers' in parsed))) return null;
         if (parsed.proxies !== undefined && !Array.isArray(parsed.proxies)) throw new InvalidConfigError('Mihomo proxies must be an array');
         if (parsed['proxy-providers'] !== undefined && (!parsed['proxy-providers'] || typeof parsed['proxy-providers'] !== 'object' || Array.isArray(parsed['proxy-providers']))) throw new InvalidConfigError('Mihomo proxy-providers must be a mapping');
@@ -180,26 +198,19 @@ export function parseClashYaml(content, { target } = {}) {
         delete config.proxies;
         return { type: 'yamlConfig', proxies, config };
     }
-    try {
-        const parsed = yaml.load(content);
-        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.proxies)) {
-            const proxies = parsed.proxies
-                .map(p => convertYamlProxyToObject(p))
-                .filter(p => p != null);
-            if (proxies.length > 0) {
-                const configOverrides = deepCopy(parsed);
-                delete configOverrides.proxies;
-                return {
-                    type: 'yamlConfig',
-                    proxies,
-                    config: Object.keys(configOverrides).length > 0 ? configOverrides : null
-                };
-            }
-        }
-    } catch (e) {
-        // Not valid YAML or doesn't have proxies array
+    const proxies = [];
+    const droppedNames = [];
+    for (const node of Array.isArray(parsed?.proxies) ? parsed.proxies : []) {
+        const proxy = convertYamlProxyToObject(node);
+        if (proxy) proxies.push(proxy);
+        else if (node?.name || node?.tag) droppedNames.push(node.name || node.tag);
     }
-    return null;
+    if (proxies.length === 0 && !hasClashProxyProviders(parsed)) return null;
+
+    const config = deepCopy(parsed);
+    delete config.proxies;
+    return { type: 'yamlConfig', proxies, ...(droppedNames.length > 0 ? { droppedNames } : {}),
+        config: Object.keys(config).length > 0 ? config : null };
 }
 
 /**
@@ -218,9 +229,22 @@ export function parseSurgeIni(content) {
     try {
         const parsed = convertSurgeIniToJson(content);
         if (parsed && Array.isArray(parsed.proxies) && parsed.proxies.length > 0) {
-            const proxies = parsed.proxies
-                .map(line => convertSurgeProxyToObject(line))
-                .filter(p => p != null);
+            const proxies = [];
+            const droppedNames = [];
+            for (const line of parsed.proxies) {
+                const proxy = convertSurgeProxyToObject(line);
+                if (proxy?.tag) {
+                    proxies.push(proxy);
+                } else {
+                    const equals = line.indexOf('=');
+                    if (equals < 0) continue;
+                    const name = line.slice(0, equals).trim();
+                    const type = line.slice(equals + 1).trim().toLowerCase();
+                    if (name && !(name === 'DIRECT' && type === 'direct') && !(name === 'REJECT' && type === 'reject')) {
+                        droppedNames.push(name);
+                    }
+                }
+            }
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
                 // Remove fields that are handled separately
@@ -243,6 +267,7 @@ export function parseSurgeIni(content) {
                 return {
                     type: 'surgeConfig',
                     proxies,
+                    ...(droppedNames.length > 0 ? { droppedNames } : {}),
                     config: Object.keys(configOverrides).length > 0 ? configOverrides : null
                 };
             }
@@ -252,22 +277,6 @@ export function parseSurgeIni(content) {
         console.warn('Surge INI parsing failed:', e?.message || e);
     }
     return null;
-}
-
-function splitSurgeGroupParts(value) {
-    const parts = [];
-    let start = 0;
-    let quoted = false;
-    for (let index = 0; index < value.length; index++) {
-        const character = value[index];
-        if (character === '"') quoted = !quoted;
-        if (character === ',' && !quoted) {
-            parts.push(value.slice(start, index));
-            start = index + 1;
-        }
-    }
-    parts.push(value.slice(start));
-    return parts;
 }
 
 export function parseSurgeGroupListOption(value) {
@@ -298,7 +307,7 @@ export function parseSurgeProxyGroupLine(line) {
     }
 
     const [, name, type, rest] = match;
-    const parts = splitSurgeGroupParts(rest ?? '');
+    const parts = splitSurgeParts(rest ?? '');
 
     // Separate proxy list from extra parameters
     const proxies = [];

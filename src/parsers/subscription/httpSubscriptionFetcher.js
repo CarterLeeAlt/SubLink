@@ -1,5 +1,5 @@
-import { decodeBase64 } from '../../utils.js';
-import { parseSubscriptionContent } from './subscriptionContentParser.js';
+import { tryDecodeBase64 } from '../../utils.js';
+import { hasClashProxyProviders, parseSubscriptionContent } from './subscriptionContentParser.js';
 import yaml from 'js-yaml';
 import { InvalidConfigError, InvalidPayloadError } from '../../services/errors.js';
 
@@ -168,77 +168,42 @@ function isPlainSubscriptionContent(content) {
     if (!content || typeof content !== 'string') {
         return false;
     }
-    return detectFormat(content) !== 'unknown' ||
-        hasSubscriptionUriLine(content) ||
-        isLikelyTomlConfig(content);
+    return hasSubscriptionUriLine(content) || isLikelyTomlConfig(content) || detectFormat(content) !== 'unknown';
 }
 
-function decodeUriComponentIfNeeded(text) {
-    const trimmed = text.trim();
-    if (!trimmed.includes('%')) {
-        return trimmed;
-    }
-
+function decodeOuterUriComponent(text) {
+    if (!text.includes('%')) return undefined;
+    let decoded;
     try {
-        return decodeURIComponent(trimmed).trim();
-    } catch (urlError) {
-        console.warn('Failed to URL decode the text:', urlError);
-        return trimmed;
+        decoded = decodeURIComponent(text).trim();
+    } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return undefined;
     }
+    return isPlainSubscriptionContent(decoded) ? decoded : undefined;
 }
 
-function normalizeBase64Candidate(text) {
-    const compact = text.replace(/\s+/g, '');
-    if (!compact || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(compact)) {
-        return null;
-    }
-    if (/=/.test(compact.replace(/={0,2}$/, ''))) {
-        return null;
-    }
-
-    const withoutPadding = compact.replace(/=+$/, '');
-    if (withoutPadding.length % 4 === 1) {
-        return null;
-    }
-
-    const normalized = withoutPadding.replace(/-/g, '+').replace(/_/g, '/');
-    return normalized + '='.repeat((4 - normalized.length % 4) % 4);
-}
-
-/**
- * Decode content only when the payload proves it is an encoded subscription.
- * @param {string} text - Raw text content
- * @returns {string} - Decoded content
- */
 function decodeContent(text) {
-    const urlDecodedText = decodeUriComponentIfNeeded(text);
-    if (isPlainSubscriptionContent(urlDecodedText)) {
-        return urlDecodedText;
-    }
+    const content = text.trim();
+    // A plain subscription may still contain escaped credentials or transport parameters.
+    if (isPlainSubscriptionContent(content)) return { content, wasEncoded: false };
 
-    const base64Candidate = normalizeBase64Candidate(urlDecodedText);
-    if (!base64Candidate) {
-        return urlDecodedText;
-    }
+    const decoded = tryDecodeBase64(content)?.trim();
+    const unwrapped = decoded && (isPlainSubscriptionContent(decoded) ? decoded : decodeOuterUriComponent(decoded));
+    const wrappedContent = unwrapped || decodeOuterUriComponent(content);
+    return wrappedContent ? { content: wrappedContent, wasEncoded: true } : { content, wasEncoded: false };
+}
 
-    try {
-        const decodedText = decodeUriComponentIfNeeded(decodeBase64(base64Candidate));
-        if (isPlainSubscriptionContent(decodedText)) {
-            return decodedText;
-        }
-    } catch (e) {
-        return urlDecodedText;
-    }
-
-    return urlDecodedText;
+function needsRealityMlkemDefault(options) {
+    return options != null && options['support-x25519mlkem768'] == null;
 }
 
 /**
  * Detect the format of subscription content
  * @param {string} content - Decoded subscription content
- * @returns {'clash'|'singbox'|'surge'|'unknown'} - Detected format
+ * @returns {'clash'|'clash-inline'|'singbox'|'surge'|'unknown'} - Detected format
  */
-function detectFormat(content) {
+function detectFormat(content, { wasEncoded = false } = {}) {
     const trimmed = content.trim();
 
     // Try JSON (Sing-Box format)
@@ -253,10 +218,17 @@ function detectFormat(content) {
         }
     }
 
-    // A provider must contain actual nodes, not merely a matching word in an error page.
     try {
         const parsed = yaml.load(trimmed);
-        if (Array.isArray(parsed?.proxies) && parsed.proxies.length > 0) return 'clash';
+        if (Array.isArray(parsed?.proxies) && parsed.proxies.length > 0) {
+            // A remote provider bypasses configuration overrides and node normalization.
+            const needsInline = wasEncoded || !Object.keys(parsed).every(key => key === 'proxies') ||
+                parsed.proxies.some(node => (node != null && Object.hasOwn(node, 'dialer-proxy')) ||
+                    needsRealityMlkemDefault(node?.['reality-opts']) ||
+                    needsRealityMlkemDefault(node?.['xhttp-opts']?.['download-settings']?.['reality-opts']));
+            return needsInline ? 'clash-inline' : 'clash';
+        }
+        if (hasClashProxyProviders(parsed)) return 'clash-inline';
     } catch { /* Other supported content types are checked below. */ }
 
     if (/\[(General|Proxy|Rule|Proxy Group)\]/i.test(trimmed)) {
@@ -276,9 +248,8 @@ export async function fetchSubscription(url, userAgent) {
     try {
         const headers = userAgent ? { 'User-Agent': userAgent } : undefined;
         const { text } = await fetchSubscriptionText(url, { headers });
-        const decodedText = decodeContent(text);
-
-        return parseSubscriptionContent(decodedText);
+        const { content } = decodeContent(text);
+        return parseSubscriptionContent(content);
     } catch (error) {
         console.error('Error fetching or parsing HTTP(S) content:', error);
         return null;
@@ -289,14 +260,14 @@ export async function fetchSubscription(url, userAgent) {
  * Fetch subscription content and detect its format without parsing
  * @param {string} url - The subscription URL to fetch
  * @param {string} userAgent - Optional User-Agent header
- * @returns {Promise<{content: string, format: 'clash'|'singbox'|'surge'|'unknown', url: string, subscriptionUserinfo?: string}|null>}
+ * @returns {Promise<{content: string, format: 'clash'|'clash-inline'|'singbox'|'surge'|'unknown', url: string, subscriptionUserinfo?: string}|null>}
  */
 export async function fetchSubscriptionWithFormat(url, userAgent) {
     try {
         const headers = userAgent ? { 'User-Agent': userAgent } : undefined;
         const { text, response } = await fetchSubscriptionText(url, { headers });
-        const content = decodeContent(text);
-        const format = detectFormat(content);
+        const { content, wasEncoded } = decodeContent(text);
+        const format = detectFormat(content, { wasEncoded });
 
         const subscriptionUserinfo = response.headers.get('subscription-userinfo') || undefined;
 

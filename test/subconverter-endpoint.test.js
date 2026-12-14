@@ -207,10 +207,27 @@ describe('GET /subconverter', () => {
             const res = await app.request('http://localhost/subconverter?selectedRules=minimal&group_by_country=true');
             const text = await res.text();
 
-            // Should contain country url-test groups with (?i) flag and \b boundaries for ASCII aliases
-            expect(text).toMatch(/custom_proxy_group=🇭🇰 Hong Kong`url-test`\(\?i\)\(香港\|\\bHong Kong\\b\|\\bHK\\b\)/);
-            expect(text).toMatch(/custom_proxy_group=🇯🇵 Japan`url-test`\(\?i\)\(日本\|\\bJapan\\b\|\\bJP\\b\)/);
-            expect(text).toMatch(/custom_proxy_group=🇺🇸 United States`url-test`\(\?i\)\(美国\|\\bUnited States\\b\|\\bUS\\b\)/);
+            const getPattern = (groupLabel) => {
+                const line = text.split('\n').find(l => l.startsWith(`custom_proxy_group=${groupLabel}\`url-test\``));
+                expect(line).toBeDefined();
+                const rawPattern = line.split('`')[2];
+                expect(rawPattern.startsWith('(?i)')).toBe(true);
+                return new RegExp(rawPattern.slice(4), 'i');
+            };
+
+            const hk = getPattern('🇭🇰 Hong Kong');
+            expect(hk.test('HK_01')).toBe(true);
+            expect(hk.test('🇭🇰 01')).toBe(true);
+            expect(hk.test('香港节点')).toBe(true);
+            expect(hk.test('thinking')).toBe(false);
+
+            const jp = getPattern('🇯🇵 Japan');
+            expect(jp.test('Japan01')).toBe(true);
+            expect(jp.test('日本线路')).toBe(true);
+
+            const us = getPattern('🇺🇸 United States');
+            expect(us.test('US_01')).toBe(true);
+            expect(us.test('plus')).toBe(false);
         });
 
         it('generates Manual Switch group with all nodes', async () => {

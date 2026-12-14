@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import yaml from 'js-yaml';
 import { createTranslator } from '../src/i18n/index.js';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
-import { sanitizeClashProxyGroups } from '../src/builders/helpers/clashConfigUtils.js';
 
 // Create translator for tests
 const t = createTranslator('zh-CN');
@@ -67,24 +66,24 @@ proxies:
     expect(nodeSelect.use).toContain('my-provider');
   });
 
-  it('sanitizeClashProxyGroups should not remove provider node references when group uses providers', () => {
-    const config = {
-      proxies: [],
+  it('cleans final groups while keeping exact static and provider names', async () => {
+    const input = yaml.dump({ proxies: [
+      { name: 'Local', type: 'ss', server: 'plain.example', port: 443, cipher: 'aes-128-gcm', password: 'fixture' },
+      { name: 'Local ', type: 'ss', server: 'space.example', port: 443, cipher: 'aes-128-gcm', password: 'fixture' }
+    ] });
+    const baseConfig = {
+      'proxy-providers': { remote: { type: 'http', url: 'https://example.com/list.yaml', path: './remote.yaml' } },
       'proxy-groups': [
-        {
-          name: 'Custom Group',
-          type: 'select',
-          use: ['my-provider'],
-          proxies: ['node-from-provider']
-        }
+        { name: 'Manual', type: 'select', proxies: ['Local ', 'Local', 'Local ', ' Local', 'Missing', ' '] },
+        { name: 'Remote', type: 'select', use: ['remote'], proxies: ['Provider Node ', 'Provider Node', 'Provider Node ', '', null] }
       ]
     };
-
-    sanitizeClashProxyGroups(config);
-
-    const grp = (config['proxy-groups'] || [])[0];
-    expect(grp).toBeDefined();
-    expect(grp.proxies).toContain('node-from-provider');
+    const built = yaml.load(await new ClashConfigBuilder(input, 'minimal', [], baseConfig, 'zh-CN').build());
+    const groups = built['proxy-groups'];
+    expect(groups.find(group => group.name === 'Manual').proxies).toEqual(['Local ', 'Local']);
+    expect(groups.find(group => group.name === 'Remote')).toEqual({
+      name: 'Remote', type: 'select', use: ['remote'], proxies: ['Provider Node ', 'Provider Node']
+    });
   });
 
   it('should default Private and Location:CN groups to DIRECT', async () => {

@@ -1,10 +1,10 @@
 import { isIP } from 'node:net';
 import { SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateRuleSets, generateRules, getDomainRuleBatches, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
-import { deepCopy, groupProxiesByCountry } from '../utils.js';
+import { deepCopy, groupProxiesByCountry, normalizeHysteria2PortRanges, parseBandwidthMbps } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers as buildSelectorMemberList, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
-import { normalizeGroupName } from './helpers/groupNameUtils.js';
+import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName } from './helpers/groupNameUtils.js';
 import { DEFAULT_UI_DOWNLOAD_URL } from '../config/ruleUrls.js';
 import { InvalidConfigError } from '../services/errors.js';
 import { isEmptyDirectOutbound } from '../parsers/subscription/subscriptionContentParser.js';
@@ -64,10 +64,10 @@ function toSingboxPlugin(plugin, opts) {
     const pluginOpts = Object.entries(opts ?? {}).flatMap(([key, value]) => {
         const name = Object.hasOwn(spec.keys, key) ? spec.keys[key] : key;
         const escapedName = escapeSip003(name);
+        // TLS is a presence flag, whereas mux takes a numeric concurrency limit.
+        if (name === 'mux' && typeof value === 'boolean') return [`mux=${Number(value)}`];
         if (value === true) return [escapedName];
-        // sing-box enables `tls` by mere presence, but reads `mux` as a
-        // count whose absence means 1, so false needs a different spelling.
-        if (value === false) return name === 'mux' ? ['mux=0'] : [];
+        if (value === false) return [];
         if (value == null || typeof value === 'object') return [];
         return [`${escapedName}=${escapeSip003(value)}`];
     }).join(';');
@@ -109,6 +109,8 @@ function pickDirectDnsResolverTag(servers, outbounds, allowFallback = true) {
 }
 
 export class SingboxConfigBuilder extends BaseConfigBuilder {
+    proxyDetourField = 'detour';
+
     constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = false) {
         const defaultBaseConfig = singboxVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
         super(inputString, baseConfig ?? defaultBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
@@ -122,6 +124,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.externalUiDownloadUrl = externalUiDownloadUrl;
         this.singboxVersion = singboxVersion;  // '1.11', '1.12' or '1.14'
         this.droppedOutboundTags = new Set();
+        this.dnsDetourSources = new WeakMap();
 
         const proxyDns = this.config.dns?.servers?.find(server => server?.tag === 'dns_proxy');
         const defaultProxyDns = defaultBaseConfig.dns.servers.find(server => server.tag === 'dns_proxy');
@@ -134,9 +137,14 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return 'singboxConfig';
     }
 
-    applyConfigOverrides(overrides, sourceType = null) {
-        super.applyConfigOverrides(overrides, sourceType);
+    applyConfigOverrides(overrides, sourceType = null, source) {
+        super.applyConfigOverrides(overrides, sourceType, source);
         if (sourceType != null && sourceType !== this.getSupportedConfigFormat()) return;
+        if (source) {
+            if (Object.hasOwn(overrides ?? {}, 'route')) source.route = this.config.route;
+            if (Array.isArray(overrides?.http_clients)) source.httpClients = this.config.http_clients;
+            if (Object.hasOwn(overrides ?? {}, 'experimental')) source.clashApi = this.config.experimental?.clash_api;
+        }
         if (!Array.isArray(overrides?.__directOutbounds)) return;
 
         const outbounds = this.config.outbounds ??= [];
@@ -153,10 +161,11 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             const index = outbounds.findIndex(existing => existing?.tag === copy.tag);
             if (index < 0) outbounds.push(copy);
             else outbounds[index] = copy;
+            if (source && copy.detour) (source.dialers ??= []).push(copy);
         }
     }
 
-    mergeDnsConfig(existing, incoming) {
+    mergeDnsConfig(existing, incoming, source) {
         const incomingServers = incoming.servers;
         const legacy = this.singboxVersion === '1.11';
         const compatible = server => legacy
@@ -177,8 +186,15 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const replacesPolicy = Object.hasOwn(incoming, 'rules') && Object.hasOwn(incoming, 'final');
         const servers = replacesPolicy ? new Map() : new Map(baseServers);
         for (const server of result.servers) {
-            if (server.tag === 'dns_proxy' && !Object.hasOwn(server, 'detour') && baseServers.get(server.tag)?.detour) {
-                server.detour = baseServers.get(server.tag).detour;
+            let detourSource = source;
+            const previous = baseServers.get(server.tag);
+            if (server.tag === 'dns_proxy' && !Object.hasOwn(server, 'detour') && previous?.detour) {
+                server.detour = previous.detour;
+                detourSource = this.dnsDetourSources.get(previous);
+            }
+            if (server.detour && detourSource) {
+                this.dnsDetourSources.set(server, detourSource);
+                (detourSource.dialers ??= []).push(server);
             }
             servers.set(server.tag, server);
         }
@@ -196,6 +212,26 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return result;
     }
 
+    rewriteSourceReferences(source, resolveName) {
+        super.rewriteSourceReferences(source, resolveName);
+        const rewrite = (record, field) => {
+            if (record?.[field]) record[field] = resolveName(record[field]);
+        };
+        rewrite(source.route, 'final');
+        if (Array.isArray(source.route?.rules)) source.route.rules.forEach(rule => rewrite(rule, 'outbound'));
+        if (Array.isArray(source.route?.rule_set)) source.route.rule_set.forEach(ruleSet => rewrite(ruleSet, 'download_detour'));
+        rewrite(source.clashApi, 'external_ui_download_detour');
+        for (const record of [...(source.dialers ?? []), ...(source.httpClients ?? [])]) rewrite(record, 'detour');
+    }
+
+    getProxyCollection() {
+        return this.config.outbounds;
+    }
+
+    skipProxy(tag) {
+        this.droppedOutboundTags.add(tag);
+    }
+
     getProxies() {
         return this.config.outbounds.filter(outbound => outbound?.server != undefined);
     }
@@ -204,13 +240,17 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return proxy.tag;
     }
 
-    convertProxy(proxy) {
+    convertProxy(proxy, sourceType) {
         // sing-box has no VLESS encryption option and the server rejects clients
         // without it, so emitting the node would only add a dead outbound.
         if (proxy.type === 'vless' && proxy.encryption) return null;
         // AnyTLS arrived in sing-box 1.12; 1.11 rejects the unknown outbound
         // type and with it the whole config.
         if (proxy.type === 'anytls' && this.singboxVersion === '1.11') return null;
+        if (proxy.type === 'hysteria') return null;
+        // certificate_public_key_sha256 was introduced in sing-box 1.13; 1.11 and 1.12 reject the unknown field.
+        if (sourceType === 'singboxConfig' && this.singboxVersion !== '1.14' &&
+            proxy.tls?.certificate_public_key_sha256 !== undefined) return null;
 
         // Create a shallow copy to avoid mutating the original
         const sanitized = { ...proxy };
@@ -238,7 +278,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // (NetworkList in option/types.go); a stray "tcp" silently disables UDP for
         // every group that selects this node — including DNS hijack and fakeip.
         delete sanitized.udp;
-        delete sanitized.network;
+        if (sourceType !== 'singboxConfig') delete sanitized.network;
 
         if (sanitized.plugin) {
             const plugin = toSingboxPlugin(sanitized.plugin, sanitized.plugin_opts);
@@ -256,6 +296,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         if (sanitized.tls?.reality?.support_x25519mlkem768 !== undefined) {
             sanitized.tls = { ...sanitized.tls, reality: { ...sanitized.tls.reality } };
             delete sanitized.tls.reality.support_x25519mlkem768;
+        }
+
+        if (Object.hasOwn(sanitized.tls ?? {}, 'cert_fingerprint')) {
+            // A whole-certificate pin cannot be represented by a public-key pin.
+            sanitized.tls = { ...sanitized.tls };
+            delete sanitized.tls.cert_fingerprint;
         }
 
         // Remove 'alpn' from root level - it should only exist inside 'tls' object for sing-box
@@ -278,51 +324,54 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         if (sanitized.type === 'hysteria2') {
             // sing-box names port-hopping/bandwidth fields differently from the
             // share-link shape, and rejects unknown fields outright
-            if (sanitized.ports) {
-                const ranges = String(sanitized.ports).split(',')
-                    .map(range => range.trim().replace('-', ':'))
-                    .filter(Boolean);
-                if (ranges.length > 0) {
-                    sanitized.server_ports = ranges;
-                }
-                delete sanitized.ports;
+            const ports = normalizeHysteria2PortRanges(sanitized.ports);
+            if (ports) {
+                sanitized.server_ports = ports.split(',').map(range => {
+                    const [first, last = first] = range.split('-');
+                    return `${first}:${last}`;
+                });
             }
+            delete sanitized.ports;
             if (typeof sanitized.hop_interval === 'number') {
                 sanitized.hop_interval = `${sanitized.hop_interval}s`;
             }
-            if (sanitized.up !== undefined) {
-                sanitized.up_mbps = sanitized.up;
-                delete sanitized.up;
-            }
-            if (sanitized.down !== undefined) {
-                sanitized.down_mbps = sanitized.down;
-                delete sanitized.down;
+            for (const direction of ['up', 'down']) {
+                const field = `${direction}_mbps`;
+                const mbps = parseBandwidthMbps(sanitized[field] ?? sanitized[direction]);
+                if (mbps === undefined) delete sanitized[field];
+                else sanitized[field] = mbps;
+                delete sanitized[direction];
             }
             delete sanitized.auth;
             delete sanitized.recv_window_conn;
             delete sanitized.fast_open;
         }
 
+        if (sanitized.type === 'tuic') {
+            if (sanitized.disable_sni !== undefined && sanitized.tls?.disable_sni === undefined) {
+                sanitized.tls = { ...sanitized.tls, disable_sni: sanitized.disable_sni };
+            }
+            const zeroRtt = sanitized.zero_rtt_handshake ?? sanitized.reduce_rtt ?? sanitized.zero_rtt;
+            if (zeroRtt !== undefined) sanitized.zero_rtt_handshake = zeroRtt;
+            delete sanitized.disable_sni;
+            delete sanitized.zero_rtt;
+            delete sanitized.reduce_rtt;
+            delete sanitized.fast_open;
+            delete sanitized.flow;
+        }
+
         return sanitized;
     }
 
     addCustomItems(customItems) {
-        for (const item of customItems) {
-            if (!item?.tag) continue;
-            const converted = this.convertProxy(item);
-            if (converted) {
-                this.addProxyToConfig(converted);
-            } else {
-                this.droppedOutboundTags.add(item.tag);
-            }
-        }
+        super.addCustomItems(customItems);
         // Prune broken proxy detour chains after dedup so selector and custom-rule group creation sees the true proxy set.
         this.pruneDroppedOutboundReferences({ validateExternal: false });
     }
 
     addProxyToConfig(proxy) {
         this.config.outbounds = this.config.outbounds || [];
-        addProxyWithDedup(this.config.outbounds, proxy, {
+        return addProxyWithDedup(this.config.outbounds, proxy, {
             getName: (item) => item?.tag,
             setName: (item, name) => {
                 if (item) item.tag = name;
@@ -385,9 +434,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.config.outbounds.unshift(group);
     }
 
-    buildSelectorMembers(proxyList = []) {
+    buildSelectorMembers(proxyList = [], groupName) {
         return buildSelectorMemberList({
-            proxyList,
+            proxyList: groupName ? this.filterCyclicGroupMembers(groupName, proxyList) : proxyList,
             translator: this.t,
             groupByCountry: this.groupByCountry,
             manualGroupName: this.manualGroupName,
@@ -401,11 +450,11 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         outbounds.forEach(outbound => {
             if (outbound !== this.t('outboundNames.Node Select')) {
                 if (outbound === 'REJECT') return;
-                let selectorMembers = this.buildSelectorMembers(proxyList);
                 const tag = this.t(`outboundNames.${outbound}`);
                 if (this.hasOutboundTag(tag)) {
                     return;
                 }
+                let selectorMembers = this.buildSelectorMembers(proxyList, tag);
                 // For rules that should default to DIRECT, move DIRECT to the front
                 if (DIRECT_DEFAULT_RULES.has(outbound)) {
                     selectorMembers = ['DIRECT', ...selectorMembers.filter(p => p !== 'DIRECT')];
@@ -420,33 +469,27 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     }
 
     addCustomRuleGroups(proxyList) {
-        if (Array.isArray(this.customRules)) {
-            this.customRules.forEach(rule => {
-                if (!rule?.name || rule.name === 'DIRECT' || rule.name === 'REJECT') return;
-                const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList);
-                const selectorMembers = buildCustomRuleMembers({
-                    proxyList,
-                    translator: this.t,
-                    manualGroupName: this.manualGroupName,
-                    includeAutoSelect,
-                    includeReject: false
-                });
-                if (this.hasOutboundTag(rule.name)) return;
-                this.config.outbounds.push({
-                    type: "selector",
-                    tag: rule.name,
-                    outbounds: selectorMembers
-                });
+        for (const tag of this.getCustomRuleGroupNames()) {
+            if (this.hasOutboundTag(tag)) continue;
+            const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList);
+            const outbounds = buildCustomRuleMembers({
+                proxyList: this.filterCyclicGroupMembers(tag, proxyList),
+                translator: this.t,
+                manualGroupName: this.manualGroupName,
+                includeAutoSelect,
+                includeReject: false
             });
+            this.config.outbounds.push({ type: 'selector', tag, outbounds });
         }
     }
 
     addFallBackGroup(proxyList) {
-        const selectorMembers = this.buildSelectorMembers(proxyList);
-        if (this.hasOutboundTag(this.t('outboundNames.Fall Back'))) return;
+        const tag = this.t('outboundNames.Fall Back');
+        if (this.hasOutboundTag(tag)) return;
+        const selectorMembers = this.buildSelectorMembers(proxyList, tag);
         this.config.outbounds.push({
             type: "selector",
-            tag: this.t('outboundNames.Fall Back'),
+            tag,
             outbounds: selectorMembers
         });
     }
@@ -473,45 +516,48 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
         }
 
-        const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b));
-        const countryGroupNames = [];
-        const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates();
-
-        countries.forEach(country => {
-            const { emoji, name, proxies: countryProxies } = countryGroups[country];
-            if (!countryProxies || countryProxies.length === 0) {
-                return;
-            }
-            const groupName = `${emoji} ${name}`;
-            const norm = normalizeGroupName(groupName);
-            if (!existingTags.has(norm)) {
-                this.config.outbounds.push({
-                    tag: groupName,
-                    type: 'urltest',
-                    outbounds: countryProxies
-                });
-                existingTags.add(norm);
-            }
-            countryGroupNames.push(groupName);
-        });
-
+        const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b)).map(country => countryGroups[country]);
+        const countryGroupNames = countries.map(({ emoji, name }) => `${emoji} ${name}`);
         const nodeSelectTag = this.t('outboundNames.Node Select');
         const nodeSelectGroup = this.config.outbounds.find(o => normalizeGroupName(o?.tag) === normalizeGroupName(nodeSelectTag));
-        if (nodeSelectGroup && Array.isArray(nodeSelectGroup.outbounds)) {
-            const rebuilt = buildNodeSelectMembers({
+        if (Array.isArray(nodeSelectGroup?.outbounds)) {
+            nodeSelectGroup.outbounds = buildNodeSelectMembers({
                 proxyList: [],
                 translator: this.t,
                 groupByCountry: true,
                 manualGroupName,
                 countryGroupNames,
-                includeAutoSelect,
+                includeAutoSelect: this.includeAutoSelect && this.hasAutoSelectCandidates(),
                 includeReject: false
             });
-            nodeSelectGroup.outbounds = rebuilt;
         }
+
+        const { graph, droppedGroups } = this.addCountryUserGroupDependencies(
+            this.buildOutboundGroupGraph(this.config.outbounds), this.config.outbounds, existingTags, countryGroupNames,
+            ({ name, proxies }) => ({ type: 'selector', tag: name, outbounds: proxies })
+        );
+
+        countries.forEach(({ proxies: countryProxies }, index) => {
+            const groupName = countryGroupNames[index];
+            const norm = normalizeGroupName(groupName);
+            if (!existingTags.has(norm)) {
+                const members = this.selectCountryGroupMembers(graph, groupName, countryProxies, droppedGroups);
+                this.config.outbounds.push({
+                    tag: groupName,
+                    type: 'urltest',
+                    outbounds: members.length ? members : ['DIRECT']
+                });
+                existingTags.add(norm);
+            }
+        });
 
         this.countryGroupNames = countryGroupNames;
         this.manualGroupName = manualGroupName;
+    }
+
+    buildOutboundGroupGraph(outbounds) {
+        return buildGroupMemberGraph(outbounds.filter(outbound => Array.isArray(outbound.outbounds))
+            .map(outbound => ({ name: outbound.tag, proxies: outbound.outbounds })));
     }
 
     /**
@@ -519,17 +565,18 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
      * Handles same-tag groups by merging outbound references
      * @param {Array} userGroups - User-defined proxy groups from input config (converted to Clash format)
      */
-    mergeUserProxyGroups(userGroups) {
-        if (!Array.isArray(userGroups)) return;
+    mergeUserProxyGroups(userGroups, { groups = this.config.outbounds, graph } = {}) {
+        if (!userGroups?.length) return;
 
         const proxyList = this.getProxyList();
 
         // Build valid reference set (proxy tags, group tags, special names)
-        const existingRefs = (this.config.outbounds || [])
+        const existingRefs = groups
             .filter(o => ['selector', 'urltest', 'direct'].includes(o?.type))
             .map(o => o.type === 'direct' ? o.tag : normalizeGroupName(o.tag))
             .filter(Boolean);
         const validRefs = new Set(['DIRECT', ...proxyList, ...existingRefs]);
+        graph ??= this.addProxyDependencies(this.buildOutboundGroupGraph(groups));
 
         // Resolve forward references without retaining groups backed only by unsupported providers.
         let resolvedGroup = true;
@@ -547,17 +594,17 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         userGroups.forEach(userGroup => {
             if (!userGroup?.name) return;
 
-            const existingIndex = (this.config.outbounds || []).findIndex(o =>
+            const existingIndex = groups.findIndex(o =>
                 normalizeGroupName(o?.tag) === normalizeGroupName(userGroup.name)
             );
-            const outbound = existingIndex >= 0 ? this.config.outbounds[existingIndex] : {
+            const outbound = existingIndex >= 0 ? groups[existingIndex] : {
                 type: userGroup.type === 'url-test' ? 'urltest' : 'selector',
                 tag: userGroup.name,
                 outbounds: []
             };
 
             if (Array.isArray(userGroup.proxies)) {
-                const validUserOutbounds = userGroup.proxies.filter(p => validRefs.has(p));
+                const validUserOutbounds = addCycleFreeMembers(graph, userGroup.name, userGroup.proxies.filter(p => validRefs.has(p)));
                 outbound.outbounds = [...new Set([
                     ...(outbound.outbounds || []),
                     ...validUserOutbounds
@@ -572,11 +619,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
 
             if (existingIndex < 0 && outbound.outbounds?.length > 0) {
-                this.config.outbounds.push(outbound);
-            } else if (existingIndex < 0 && userGroup.proxies?.length > 0) {
+                groups.push(outbound);
+            } else if (groups === this.config.outbounds && existingIndex < 0 && userGroup.proxies?.length > 0) {
                 this.droppedOutboundTags.add(userGroup.name);
             }
         });
+        return graph;
     }
 
     /**

@@ -1,3 +1,42 @@
+function* unquotedIndices(value) {
+    let quoted = false;
+    for (let index = 0; index < value.length; index++) {
+        const character = value[index];
+        if (quoted && character === '\\' && /["\\]/.test(value[index + 1] ?? '')) {
+            index++;
+        } else if (character === '"') {
+            quoted = !quoted;
+        } else if (!quoted) {
+            yield index;
+        }
+    }
+}
+
+export function splitSurgeParts(value) {
+    const parts = [];
+    let start = 0;
+    for (const index of unquotedIndices(value)) {
+        if (value[index] === ',') {
+            parts.push(value.slice(start, index));
+            start = index + 1;
+        }
+    }
+    parts.push(value.slice(start));
+    return parts;
+}
+
+export function stripSurgeComment(line) {
+    // Unquoted credentials and URLs can contain comment markers without a preceding space.
+    for (const index of unquotedIndices(line)) {
+        const character = line[index];
+        if ((character === ';' || (character === '/' && line[index + 1] === '/')) &&
+            (index === 0 || /\s/.test(line[index - 1]))) {
+            return line.slice(0, index).trim();
+        }
+    }
+    return line.trim();
+}
+
 function parseSurgeValue(rawValue = '') {
     const trimmed = rawValue.trim();
     if (trimmed === '') return '';
@@ -27,8 +66,8 @@ export function convertSurgeIniToJson(content) {
     };
 
     for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith(';') || line.startsWith('#')) {
+        const line = stripSurgeComment(rawLine);
+        if (!line || line.startsWith('#')) {
             continue;
         }
         const sectionMatch = line.match(/^\[(.+)]$/);

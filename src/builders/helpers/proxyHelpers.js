@@ -24,9 +24,9 @@ export function addProxyWithDedup(collection, proxy, { getName = defaultGetName,
 
     let candidate = proxy;
     const targetName = getName(candidate) || '';
-    const hasIdentical = collection.some(item => isSame(item, candidate));
-    if (hasIdentical) {
-        return;
+    const matched = collection.find(item => isSame(item, candidate));
+    if (matched !== undefined) {
+        return { action: 'deduped', originalName: targetName, finalName: getName(matched) || '' };
     }
 
     const usedNames = new Set(collection.map(item => getName(item) || ''));
@@ -40,4 +40,20 @@ export function addProxyWithDedup(collection, proxy, { getName = defaultGetName,
     }
 
     collection.push(candidate);
+    const finalName = getName(candidate) || '';
+    return { action: finalName === targetName ? 'added' : 'renamed', originalName: targetName, finalName };
+}
+
+export function durationSeconds(value) {
+    if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+    if (typeof value !== 'string') return undefined;
+    const duration = value.trim();
+    if (/^\d+$/.test(duration)) return durationSeconds(Number(duration));
+    if (!/^(?:\d+(?:\.\d+)?(?:ms|s|m|h))+$/.test(duration)) return undefined;
+    const secondsPerUnit = { ms: 0.001, s: 1, m: 60, h: 3600 };
+    let seconds = 0;
+    for (const [, amount, unit] of duration.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h)/g)) {
+        seconds += Number(amount) * secondsPerUnit[unit];
+    }
+    return durationSeconds(seconds);
 }

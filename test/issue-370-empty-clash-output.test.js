@@ -54,7 +54,7 @@ describe('Issues #370/#373/#277 - remote subscription decode and empty Clash out
 
         const result = await fetchSubscriptionWithFormat('https://example.com/base64-clash', 'test-agent');
 
-        expect(result.format).toBe('clash');
+        expect(result.format).toBe('clash-inline');
         expect(result.content).toBe(plainClashYaml.trim());
         expect(result.content).toContain('HK-Plain');
     });

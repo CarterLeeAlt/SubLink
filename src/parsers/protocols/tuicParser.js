@@ -28,13 +28,13 @@ export function parseTuic(url) {
         server_port: port,
         uuid,
         password,
-        congestion_control: params.congestion_control,
+        congestion_control: params['congestion-controller'] ?? params.congestion_control,
         tls,
         flow: params.flow ?? undefined,
-        udp_relay_mode: params['udp-relay-mode'] || params.udp_relay_mode,
-        zero_rtt: parseBool(params['zero-rtt'], undefined),
-        reduce_rtt: parseBool(params['reduce-rtt'], undefined),
-        fast_open: parseBool(params['fast-open'], undefined),
-        disable_sni: parseBool(params['disable-sni'], undefined)
+        udp_relay_mode: params['udp-relay-mode'] ?? params.udp_relay_mode,
+        zero_rtt: parseBool(params['zero-rtt'] ?? params.zero_rtt),
+        reduce_rtt: parseBool(params['reduce-rtt'] ?? params.reduce_rtt),
+        fast_open: parseBool(params['fast-open'] ?? params.fast_open),
+        disable_sni: parseBool(params['disable-sni'] ?? params.disable_sni)
     };
 }

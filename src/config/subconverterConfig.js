@@ -5,17 +5,10 @@
 
 import { createTranslator } from '../i18n/index.js';
 import { generateRules } from './ruleGenerators.js';
-import { COUNTRY_DATA } from '../utils.js';
+import { buildCountryNameFilter, COUNTRY_DATA } from '../utils.js';
 import { DIRECT_DEFAULT_RULES } from './rules.js';
 
 const SPEED_TEST_URL = 'http://www.gstatic.com/generate_204';
-
-/**
- * Escape special regex characters in a string for use inside subconverter regex
- */
-function escapeRegex(str) {
-	return str.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
-}
 
 /**
  * Build the member list suffix for a proxy group that references country groups.
@@ -118,12 +111,7 @@ export function generateSubconverterConfig({ selectedRules = [], customRules = [
 		Object.values(COUNTRY_DATA).forEach(country => {
 			const groupName = `${country.emoji} ${country.name}`;
 			countryGroupNames.push(groupName);
-			const regex = country.aliases.map(a => {
-				const escaped = escapeRegex(a);
-				// Add word boundary for ASCII aliases to prevent substring matching (e.g. US matching AUS/RUS)
-				return /^[A-Za-z\s]+$/.test(a) ? `\\b${escaped}\\b` : escaped;
-			}).join('|');
-			countryGroupLines.push(`custom_proxy_group=${groupName}\`url-test\`(?i)(${regex})\`${SPEED_TEST_URL}\`300,,50`);
+			countryGroupLines.push(`custom_proxy_group=${groupName}\`url-test\`${buildCountryNameFilter(country)}\`${SPEED_TEST_URL}\`300,,50`);
 		});
 	}
 
