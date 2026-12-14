@@ -19,7 +19,7 @@ export const translations = {
     internalError: '内部服务器错误',
     notFound: '未找到',
     invalidFormat: '无效格式：',
-    defaultRules: ['广告拦截', '谷歌服务', '国外媒体', '电报消息'],
+    defaultRules: ['谷歌服务', '国外媒体', '电报消息'],
     configValidationError: '配置验证错误：',
     pageDescription: `${APP_NAME} - 订阅链接转换工具`,
     pageKeywords: '订阅链接,转换,Xray,SingBox,Clash,Surge',
@@ -111,7 +111,6 @@ export const translations = {
       'Auto Select': '⚡ 自动选择',
       'Node Select': '🚀 节点选择',
       'Fall Back': '🐟 漏网之鱼',
-      'Ad Block': '🚫 广告拦截',
       'AI Services': '🤖 AI 服务',
       'Bilibili': '📺 哔哩哔哩',
       'Youtube': '▶️ 油管视频',
@@ -182,7 +181,7 @@ export const translations = {
     internalError: 'Internal Server Error',
     notFound: 'Not Found',
     invalidFormat: 'Invalid format: ',
-    defaultRules: ['Ad Blocking', 'Google Services', 'Foreign Media', 'Telegram'],
+    defaultRules: ['Google Services', 'Foreign Media', 'Telegram'],
     configValidationError: 'Config validation error: ',
     pageDescription: `${APP_NAME} - Subscription Link Converter`,
     pageKeywords: 'subscription link,converter,Xray,SingBox,Clash,Surge',
@@ -273,7 +272,6 @@ export const translations = {
       'Auto Select': '⚡ Auto Select',
       'Node Select': '🚀 Node Select',
       'Fall Back': '🐟 Fall Back',
-      'Ad Block': '🚫 Ad Blocking',
       'AI Services': '🤖 AI Services',
       'Bilibili': '📺 Bilibili',
       'Youtube': '▶️ Youtube',
@@ -338,7 +336,7 @@ export const translations = {
     internalError: 'خطای داخلی سرور',
     notFound: 'یافت نشد',
     invalidFormat: 'فرمت نامعتبر: ',
-    defaultRules: ['مسدودسازی تبلیغات', 'سرویس‌های گوگل', 'رسانه‌های خارجی', 'تلگرام'],
+    defaultRules: ['سرویس‌های گوگل', 'رسانه‌های خارجی', 'تلگرام'],
     configValidationError: 'خطای اعتبارسنجی پیکربندی: ',
     pageDescription: `${APP_NAME} - مبدل لینک اشتراک`,
     pageKeywords: 'لینک اشتراک,مبدل,Xray,SingBox,Clash,Surge',
@@ -429,7 +427,6 @@ export const translations = {
       'Auto Select': '⚡ انتخاب خودکار',
       'Node Select': '🚀 انتخاب نود',
       'Fall Back': '🐟 فال بک',
-      'Ad Block': '🚫 مسدودسازی تبلیغات',
       'AI Services': '🤖 سرویس‌های هوش مصنوعی',
       'Bilibili': '📺 بیلی‌بیلی',
       'Youtube': '▶️ یوتیوب',
@@ -494,7 +491,7 @@ export const translations = {
     internalError: 'Внутренняя ошибка сервера',
     notFound: 'Не найдено',
     invalidFormat: 'Недопустимый формат: ',
-    defaultRules: ['Блокировка рекламы', 'Сервисы Google', 'Зарубежные медиа', 'Telegram'],
+    defaultRules: ['Сервисы Google', 'Зарубежные медиа', 'Telegram'],
     configValidationError: 'Ошибка проверки конфигурации: ',
     pageDescription: `${APP_NAME} - инструмент для преобразования ссылок подписки`,
     pageKeywords: 'ссылка подписки,преобразование,Xray,SingBox,Clash,Surge',
@@ -585,7 +582,6 @@ export const translations = {
       'Auto Select': '⚡ Автовыбор',
       'Node Select': '🚀 Выбор узла',
       'Fall Back': '🐟 Резерв',
-      'Ad Block': '🚫 Блокировка рекламы',
       'AI Services': '🤖 AI-сервисы',
       'Bilibili': '📺 Bilibili',
       'Youtube': '▶️ YouTube',
@@ -667,7 +663,7 @@ export function createTranslator(lang) {
       value = value?.[k];
       if (value === undefined) {
         if (checkStartsWith(key, 'outboundNames.')) {
-          return key.split('.')[1];
+          return key.slice('outboundNames.'.length);
         }
         return key;
       }

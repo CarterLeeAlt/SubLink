@@ -19,11 +19,6 @@ export const SYSTEM_DIRECT_DOMAINS = {
 
 export const UNIFIED_RULES = [
 	{
-		name: 'Ad Block',
-		site_rules: ['category-ads-all'],
-		ip_rules: []
-	},
-	{
 		name: 'AI Services',
 		site_rules: ['category-ai-!cn',],
 		ip_rules: []
@@ -124,7 +119,6 @@ export const UNIFIED_RULES = [
 
 // Rule names that should default to DIRECT instead of Node Select
 export const DIRECT_DEFAULT_RULES = new Set(['Private', 'Location:CN']);
-export const REJECT_ACTION_RULES = new Set(['Ad Block']);
 
 export const PREDEFINED_RULE_SETS = {
 	minimal: ['Location:CN', 'Private', 'Non-China'],

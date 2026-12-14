@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
+import { InvalidConfigError } from '../src/services/errors.js';
 
-describe('Issue #366 - avoid empty Auto Select groups', () => {
-    it('does not emit an empty urltest outbound when no proxies are parsed', async () => {
+describe('Issue #366 - refuse empty direct-only output when no proxies are parsed', () => {
+    it('throws InvalidConfigError instead of emitting an empty urltest or direct-only config', async () => {
         const builder = new SingboxConfigBuilder(
             'not-a-valid-subscription',
             ['Apple', 'Microsoft', 'Streaming'],
@@ -13,15 +14,6 @@ describe('Issue #366 - avoid empty Auto Select groups', () => {
             false, false, null, null, '1.12', true
         );
 
-        await builder.build();
-
-        const outbounds = builder.config.outbounds || [];
-        const autoSelect = outbounds.find(outbound => outbound?.tag === '⚡ 自动选择');
-        const nodeSelect = outbounds.find(outbound => outbound?.tag === '🚀 节点选择');
-
-        expect(autoSelect).toBeUndefined();
-        expect(nodeSelect).toBeDefined();
-        expect(nodeSelect.outbounds).not.toContain('⚡ 自动选择');
-        expect(nodeSelect.outbounds).toEqual(['DIRECT']);
+        await expect(builder.build()).rejects.toThrow(InvalidConfigError);
     });
 });

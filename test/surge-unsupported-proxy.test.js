@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { SurgeConfigBuilder } from '../src/builders/SurgeConfigBuilder.js';
+import { InvalidConfigError } from '../src/services/errors.js';
 
 /**
  * Test for GitHub Issue #299
@@ -124,7 +125,7 @@ hysteria2://11111251-af2b-49f4-aea4-56a8a8f7a391@demo1.de:8443?peer=demo1.de&ins
         }
     });
 
-    it('should handle input with only unsupported protocols gracefully', async () => {
+    it('rejects input with only unsupported protocols', async () => {
         const vlessOnlyInput = `vless://580ef251-af2b-49f4-aea4-56a8a8f7a391@1.2.3.4:8443?encryption=none&security=reality&type=tcp&sni=example.com&fp=chrome&pbk=testkey&sid=testsid#VLESS-Only`;
 
         const builder = new SurgeConfigBuilder(
@@ -137,18 +138,6 @@ hysteria2://11111251-af2b-49f4-aea4-56a8a8f7a391@demo1.de:8443?peer=demo1.de&ins
             false
         );
 
-        const result = await builder.build();
-
-        // Should still generate valid config structure
-        expect(result).toContain('[General]');
-        expect(result).toContain('[Proxy]');
-        expect(result).toContain('[Proxy Group]');
-        expect(result).toContain('[Rule]');
-
-        // Proxy groups should not contain comment strings
-        const proxyGroupMatch = result.match(/\[Proxy Group\]([\s\S]*?)(?=\n\[|$)/);
-        if (proxyGroupMatch) {
-            expect(proxyGroupMatch[1]).not.toContain('# VLESS-Only');
-        }
+        await expect(builder.build()).rejects.toThrow(InvalidConfigError);
     });
 });

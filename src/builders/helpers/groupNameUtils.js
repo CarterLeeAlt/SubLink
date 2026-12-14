@@ -48,3 +48,32 @@ export function findGroupIndexByName(groups, name) {
     const normName = normalizeGroupName(name);
     return groups.findIndex(g => g && normalizeGroupName(g.name) === normName);
 }
+
+export function buildGroupMemberGraph(groups) {
+    return new Map(groups.filter(group => group?.name).map(group => [
+        normalizeGroupName(group.name),
+        new Set(Array.isArray(group.proxies) ? group.proxies.map(normalizeGroupName) : [])
+    ]));
+}
+
+export function addCycleFreeMembers(graph, name, candidates) {
+    const source = normalizeGroupName(name);
+    const members = graph.get(source) ?? new Set();
+    graph.set(source, members);
+
+    return candidates.filter(candidate => {
+        const target = normalizeGroupName(candidate);
+        const pending = [target];
+        const visited = new Set();
+        while (pending.length > 0) {
+            const current = pending.pop();
+            if (current === source) return false;
+            if (visited.has(current)) continue;
+
+            visited.add(current);
+            for (const member of graph.get(current) ?? []) pending.push(member);
+        }
+        members.add(target);
+        return true;
+    });
+}

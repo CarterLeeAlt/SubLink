@@ -5,7 +5,9 @@ export function emitClashRules(rules = [], translator) {
         throw new Error('emitClashRules requires a translator function');
     }
     const results = [];
-    const getOutbound = rule => rule.outbound === 'DIRECT' ? 'DIRECT' : translator(`outboundNames.${rule.outbound}`);
+    const getOutbound = rule => rule.outbound === 'DIRECT' || rule.outbound === 'REJECT'
+        ? rule.outbound
+        : translator(`outboundNames.${rule.outbound}`);
 
     rules
         .filter(rule => Array.isArray(rule.src_ip_cidr) && rule.src_ip_cidr.length > 0)

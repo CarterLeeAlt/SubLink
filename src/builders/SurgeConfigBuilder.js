@@ -3,6 +3,18 @@ import { groupProxiesByCountry } from '../utils.js';
 import { SURGE_CONFIG, SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL, generateRules, getDomainRuleBatches, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
+import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName } from './helpers/groupNameUtils.js';
+import { formatSurgeGroupListOption, hasSurgeExternalMembers, parseSurgeGroupListOption, parseSurgeProxyGroupLine } from '../parsers/subscription/subscriptionContentParser.js';
+import { InvalidConfigError } from '../services/errors.js';
+
+function getWebSocketOptions(transport) {
+    const host = Object.entries(transport.headers ?? {})
+        .filter(([key]) => key.toLowerCase() === 'host')
+        .flatMap(([, value]) => value)
+        .find(value => typeof value === 'string' && value.trim());
+    const headers = host ? `, ws-headers=Host:${host.trim()}` : '';
+    return `, ws=true, ws-path=${transport.path}${headers}`;
+}
 
 export class SurgeConfigBuilder extends BaseConfigBuilder {
     constructor(inputString, selectedRules, customRules, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect = false) {
@@ -14,6 +26,10 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         this.subscriptionUrl = null;
         this.countryGroupNames = [];
         this.manualGroupName = null;
+    }
+
+    getSupportedConfigFormat() {
+        return 'surgeConfig';
     }
 
     setSubscriptionUrl(url) {
@@ -30,9 +46,11 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
      * @returns {string[]} Array of valid proxy strings (excluding comments)
      */
     getValidProxies() {
-        return this.getProxies().filter(proxy =>
-            typeof proxy === 'string' && !proxy.trimStart().startsWith('#')
-        );
+        return this.getProxies().filter(proxy => {
+            const line = typeof proxy === 'string' ? proxy.trim() : '';
+            return line && !/^[#;]/.test(line) &&
+                !/^[^=]+=\s*(?:direct|reject)(?:\s*,|\s*$)/i.test(line);
+        });
     }
 
     /**
@@ -52,6 +70,12 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         switch (proxy.type) {
             case 'shadowsocks':
                 surgeProxy = `${proxy.tag} = ss, ${proxy.server}, ${proxy.server_port}, encrypt-method=${proxy.method}, password=${proxy.password}`;
+                if ((proxy.plugin === 'obfs' || proxy.plugin === 'simple-obfs') && proxy.plugin_opts?.mode) {
+                    const { mode, host, path } = proxy.plugin_opts;
+                    surgeProxy += `, obfs=${mode}`;
+                    if (host) surgeProxy += `, obfs-host=${host}`;
+                    if (mode === 'http' && path) surgeProxy += `, obfs-uri=${path}`;
+                }
                 break;
             case 'vmess':
                 surgeProxy = `${proxy.tag} = vmess, ${proxy.server}, ${proxy.server_port}, username=${proxy.uuid}`;
@@ -71,10 +95,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
                     }
                 }
                 if (proxy.transport?.type === 'ws') {
-                    surgeProxy += `, ws=true, ws-path=${proxy.transport.path}`;
-                    if (proxy.transport.headers) {
-                        surgeProxy += `, ws-headers=Host:${proxy.transport.headers.host}`;
-                    }
+                    surgeProxy += getWebSocketOptions(proxy.transport);
                 } else if (proxy.transport?.type === 'grpc') {
                     surgeProxy += `, grpc-service-name=${proxy.transport.service_name}`;
                 }
@@ -91,16 +112,16 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
                     surgeProxy += `, alpn=${proxy.tls.alpn.join(',')}`;
                 }
                 if (proxy.transport?.type === 'ws') {
-                    surgeProxy += `, ws=true, ws-path=${proxy.transport.path}`;
-                    if (proxy.transport.headers) {
-                        surgeProxy += `, ws-headers=Host:${proxy.transport.headers.host}`;
-                    }
+                    surgeProxy += getWebSocketOptions(proxy.transport);
                 } else if (proxy.transport?.type === 'grpc') {
                     surgeProxy += `, grpc-service-name=${proxy.transport.service_name}`;
                 }
                 break;
             case 'hysteria2':
                 surgeProxy = `${proxy.tag} = hysteria2, ${proxy.server}, ${proxy.server_port}, password=${proxy.password}`;
+                if (proxy.obfs?.type === 'salamander' && proxy.obfs.password) {
+                    surgeProxy += `, salamander-password=${proxy.obfs.password}`;
+                }
                 if (proxy.tls?.server_name) {
                     surgeProxy += `, sni=${proxy.tls.server_name}`;
                 }
@@ -194,30 +215,20 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
             return null;
         }
 
-        const name = group.name;
-        const type = group.type === 'url-test' ? 'url-test' : 'select';
+        const type = group.surgeType ?? (['url-test', 'fallback'].includes(group.type) ? group.type : 'select');
         const proxies = Array.isArray(group.proxies) ? group.proxies : [];
+        const options = { ...group.surgeOptions };
 
-        let result = `${name} = ${type}`;
-        if (proxies.length > 0) {
-            result += `, ${proxies.join(', ')}`;
-        }
-
-        // Add url-test specific fields
         if (type === 'url-test') {
-            if (group.url) {
-                result += `, url=${group.url}`;
-            } else {
-                result += ', url=http://www.gstatic.com/generate_204';
-            }
-            if (group.interval) {
-                result += `, interval=${group.interval}`;
-            } else {
-                result += ', interval=300';
-            }
+            options.url ??= group.url || 'http://www.gstatic.com/generate_204';
+            options.interval ??= group.interval || 300;
+        } else if (type === 'fallback') {
+            if (group.url != null) options.url ??= group.url;
+            if (group.interval != null) options.interval ??= group.interval;
         }
 
-        return result;
+        const extraConfig = Object.entries(options).map(([key, value]) => `, ${key}=${value}`).join('');
+        return this.createProxyGroup(group.name, type, proxies, extraConfig);
     }
 
     createProxyGroup(name, type, options = [], extraConfig = '') {
@@ -296,6 +307,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
     addCustomRuleGroups(proxyList) {
         if (Array.isArray(this.customRules)) {
             this.customRules.forEach(rule => {
+                if (!rule?.name || rule.name === 'DIRECT' || rule.name === 'REJECT') return;
                 if (this.hasProxyGroup(rule.name)) return;
                 const options = buildCustomRuleMembers({
                     proxyList,
@@ -372,9 +384,94 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         this.manualGroupName = manualGroupName;
     }
 
+    mergeUserProxyGroups(userGroups) {
+        if (!Array.isArray(userGroups)) return;
+
+        const groups = this.config['proxy-groups'];
+        const parsedGroups = groups.map(group => typeof group === 'string' ? parseSurgeProxyGroupLine(group) : group);
+        const getMembers = group => Array.isArray(group?.proxies) ? group.proxies : [];
+        const getIncludeTargets = group => parseSurgeGroupListOption(group?.surgeOptions?.['include-other-group']);
+        const graph = buildGroupMemberGraph(parsedGroups.map(group => ({
+            name: group?.name,
+            proxies: [...getMembers(group), ...getIncludeTargets(group)]
+        })));
+        const namedGroups = parsedGroups.map(group => group?.name).filter(Boolean);
+        const names = ['DIRECT', 'REJECT', ...this.getProxyList(), ...namedGroups];
+        const validRefs = new Map(names.map(name => [normalizeGroupName(name), name]));
+        const validGroups = new Map(namedGroups.map(name => [normalizeGroupName(name), name]));
+        const resolveMembers = group => getMembers(group).map(member => validRefs.get(normalizeGroupName(member))).filter(Boolean);
+        const resolveIncludeOtherGroups = group => uniqueNames(getIncludeTargets(group).map(member => validGroups.get(normalizeGroupName(member))));
+
+        // Keep each group's path to a usable member before accepting optional forward references.
+        let previousSize;
+        do {
+            previousSize = validRefs.size;
+            for (const group of userGroups) {
+                const name = normalizeGroupName(group?.name);
+                if (!name || validRefs.has(name)) continue;
+                const members = addCycleFreeMembers(graph, name, resolveMembers(group));
+                const includeTargets = addCycleFreeMembers(graph, name, resolveIncludeOtherGroups(group));
+                if (members.length > 0 || includeTargets.length > 0 || hasSurgeExternalMembers(group)) {
+                    validRefs.set(name, group.name);
+                    validGroups.set(name, group.name);
+                }
+            }
+        } while (validRefs.size > previousSize);
+
+        for (const userGroup of userGroups) {
+            const name = normalizeGroupName(userGroup?.name);
+            if (!name) continue;
+            const members = addCycleFreeMembers(graph, name, resolveMembers(userGroup));
+            const index = parsedGroups.findIndex(group => normalizeGroupName(group?.name) === name);
+            const existing = parsedGroups[index];
+            const group = { ...(existing ?? userGroup), proxies: [...getMembers(existing), ...members] };
+            if (existing && userGroup.surgeType) {
+                const keepsType = userGroup.surgeType === (existing.surgeType ?? existing.type);
+                group.type = userGroup.type;
+                group.surgeType = userGroup.surgeType;
+                group.surgeOptions = { ...(keepsType ? existing.surgeOptions : {}), ...userGroup.surgeOptions };
+                group.url = userGroup.url ?? (keepsType ? existing.url : undefined);
+                group.interval = userGroup.interval ?? (keepsType ? existing.interval : undefined);
+            } else if (existing && ['url-test', 'fallback'].includes(group.surgeType ?? group.type)) {
+                group.surgeOptions = { ...group.surgeOptions };
+                if (userGroup.url != null) group.surgeOptions.url = userGroup.url;
+                if (userGroup.interval != null) group.surgeOptions.interval = userGroup.interval;
+            }
+
+            const includeTargets = addCycleFreeMembers(graph, name, resolveIncludeOtherGroups(group));
+            // Keep an existing group's valid include-other-group if dropping it would leave an empty group.
+            const effectiveIncludeTargets = existing && includeTargets.length === 0 &&
+                group.proxies.length === 0 && !hasSurgeExternalMembers(group)
+                ? resolveIncludeOtherGroups(existing)
+                : includeTargets;
+            group.surgeOptions = { ...group.surgeOptions };
+            if (effectiveIncludeTargets.length > 0) {
+                group.surgeOptions['include-other-group'] = formatSurgeGroupListOption(effectiveIncludeTargets);
+            } else {
+                delete group.surgeOptions['include-other-group'];
+            }
+
+            if (!existing && members.length === 0 && includeTargets.length === 0 && !hasSurgeExternalMembers(group)) continue;
+            const serialized = this.convertObjectGroupToSurgeString(group);
+            if (!serialized) continue;
+            if (existing) {
+                parsedGroups[index] = group;
+                groups[index] = serialized;
+            } else {
+                parsedGroups.push(group);
+                groups.push(serialized);
+            }
+        }
+    }
+
     formatConfig() {
+        if (this.getValidProxies().length === 0) {
+            throw new InvalidConfigError('No valid proxy source: refusing a direct-only subscription');
+        }
         const rules = generateRules(this.selectedRules, this.customRules);
-        const getOutbound = rule => rule.outbound === 'DIRECT' ? 'DIRECT' : this.t(`outboundNames.${rule.outbound}`);
+        const getOutbound = rule => rule.outbound === 'DIRECT' || rule.outbound === 'REJECT'
+            ? rule.outbound
+            : this.t(`outboundNames.${rule.outbound}`);
         let finalConfig = [];
 
         if (this.subscriptionUrl) {

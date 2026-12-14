@@ -20,6 +20,13 @@ export class InvalidPayloadError extends ServiceError {
     }
 }
 
+export class NotFoundError extends ServiceError {
+    constructor(message = 'Not found') {
+        super(message, 404);
+        this.name = 'NotFoundError';
+    }
+}
+
 export class ConflictError extends ServiceError {
     constructor(message = 'Conflict') {
         super(message, 409);

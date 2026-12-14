@@ -15,7 +15,7 @@ import { encodeBase64, tryDecodeSubscriptionLines } from '../utils.js';
 import { APP_NAME, APP_SUBTITLE } from '../constants.js';
 import { SHORT_CODE_PATTERN, ShortLinkService } from '../services/shortLinkService.js';
 import { ConfigStorageService } from '../services/configStorageService.js';
-import { ServiceError, InvalidPayloadError, MissingDependencyError } from '../services/errors.js';
+import { ServiceError, InvalidPayloadError, MissingDependencyError, NotFoundError } from '../services/errors.js';
 import { fetchSubscriptionText } from '../parsers/subscription/httpSubscriptionFetcher.js';
 import { normalizeRuntime } from '../runtime/runtimeConfig.js';
 import { PREDEFINED_RULE_SETS, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateSubconverterConfig } from '../config/index.js';
@@ -91,11 +91,8 @@ export function createApp(bindings = {}) {
         const requestedVersion = params.get('singbox_version') || params.get('sb_version') || params.get('sb_ver');
         const singboxConfigVersion = resolveSingboxConfigVersion(requestedVersion, getRequestHeader(c.req, 'User-Agent'));
 
-        let baseConfig = singboxConfigVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
-        if (configId?.startsWith('singbox_')) {
-            const storage = requireConfigStorage(services.configStorage);
-            baseConfig = await storage.getConfigById(configId) ?? baseConfig;
-        }
+        const baseConfig = await loadCustomBaseConfig('singbox_', configId, services.configStorage)
+            ?? (singboxConfigVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG);
 
         const builder = new SingboxConfigBuilder(
             config,
@@ -133,11 +130,7 @@ export function createApp(bindings = {}) {
             externalUiDownloadUrl,
             configId
         } = readBuilderOptions(c, params);
-        let baseConfig;
-        if (configId?.startsWith('clash_')) {
-            const storage = requireConfigStorage(services.configStorage);
-            baseConfig = await storage.getConfigById(configId);
-        }
+        const baseConfig = await loadCustomBaseConfig('clash_', configId, services.configStorage);
 
         const builder = new ClashConfigBuilder(
             config,
@@ -164,11 +157,7 @@ export function createApp(bindings = {}) {
         if (!config) throw new InvalidPayloadError('Missing config parameter');
 
         const { selectedRules, customRules, lang, ua, groupByCountry, includeAutoSelect, configId } = readBuilderOptions(c, params);
-        let baseConfig;
-        if (configId?.startsWith('surge_')) {
-            const storage = requireConfigStorage(services.configStorage);
-            baseConfig = await storage.getConfigById(configId);
-        }
+        const baseConfig = await loadCustomBaseConfig('surge_', configId, services.configStorage);
 
         const builder = new SurgeConfigBuilder(
             config,
@@ -208,7 +197,7 @@ export function createApp(bindings = {}) {
 
             if (!rawSelectedRules) {
                 selectedRules = PREDEFINED_RULE_SETS.balanced;
-            } else if (PREDEFINED_RULE_SETS[rawSelectedRules]) {
+            } else if (Object.hasOwn(PREDEFINED_RULE_SETS, rawSelectedRules)) {
                 selectedRules = PREDEFINED_RULE_SETS[rawSelectedRules];
             } else {
                 try {
@@ -414,7 +403,7 @@ export function parseSelectedRules(raw) {
 
     // 首先检查是否是预设名称 (minimal, balanced, comprehensive)
     // 这确保向后兼容主分支的 API 行为
-    if (typeof raw === 'string' && PREDEFINED_RULE_SETS[raw]) {
+    if (typeof raw === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, raw)) {
         return PREDEFINED_RULE_SETS[raw];
     }
 
@@ -559,6 +548,16 @@ function requireConfigStorage(service) {
         throw new MissingDependencyError('Config storage functionality is unavailable');
     }
     return service;
+}
+
+async function loadCustomBaseConfig(prefix, configId, configStorage) {
+    if (!configId?.startsWith(prefix)) return;
+
+    const config = await requireConfigStorage(configStorage).getConfigById(configId);
+    if (config == null) {
+        throw new NotFoundError('Custom base config not found or expired');
+    }
+    return config;
 }
 
 function handleError(c, error, logger) {

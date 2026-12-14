@@ -96,14 +96,7 @@ export const SING_BOX_CONFIG = {
 	],
 	route: {
 		default_domain_resolver: "dns_resolver",
-		"rule_set": [
-			{
-				"tag": "geosite-geolocation-!cn",
-				"type": "local",
-				"format": "binary",
-				"path": "geosite-geolocation-!cn.srs"
-			}
-		],
+		rule_set: [],
 		rules: []
 	},
 	experimental: {

@@ -4,6 +4,7 @@
  */
 
 import { CONNECTIVITY_CHECK_DOMAINS } from './rules.js';
+import { GH_PROXY_PREFIX } from './ruleUrls.js';
 
 export const SURGE_CONFIG = {
 	'general': {
@@ -17,7 +18,7 @@ export const SURGE_CONFIG = {
 		'test-timeout': 5,
 		'proxy-test-url': 'http://cp.cloudflare.com/generate_204',
 		'internet-test-url': 'http://www.apple.com/library/test/success.html',
-		'geoip-maxmind-url': 'https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb',
+		'geoip-maxmind-url': `${GH_PROXY_PREFIX}https://raw.githubusercontent.com/Loyalsoldier/geoip/release/Country.mmdb`,
 		'ipv6': false,
 		'show-error-page-for-reject': true,
 		'dns-server': '119.29.29.29, 180.184.1.1, 223.5.5.5, system',

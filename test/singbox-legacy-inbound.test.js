@@ -117,15 +117,15 @@ describe('sing-box 1.13+ compatibility: no legacy inbound fields', () => {
         expect(result.outbounds.flatMap(outbound => outbound.outbounds || [])).not.toContain('REJECT');
     });
 
-    it('should emit reject action for ad blocking rules instead of REJECT outbound', async () => {
+    it('emits a reject action for a custom REJECT rule', async () => {
         const builder = new SingboxConfigBuilder(
-            sampleInput, ['Ad Block'], [], null, 'zh-CN', null, false
+            sampleInput, [], [{ name: 'REJECT', site: ['category-ads-all'] }], null, 'zh-CN', null, false
         );
         const result = await builder.build();
 
         const rejectRule = result.route.rules.find(rule => rule.rule_set?.includes('category-ads-all'));
         expect(rejectRule).toMatchObject({ action: 'reject' });
         expect(rejectRule).not.toHaveProperty('outbound');
-        expect(result.outbounds.some(outbound => outbound.tag === '🛑 广告拦截')).toBe(false);
+        expect(result.outbounds.map(outbound => outbound.tag)).not.toContain('REJECT');
     });
 });

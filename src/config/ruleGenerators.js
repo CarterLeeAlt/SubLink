@@ -28,9 +28,9 @@ function toStringArray(value) {
 // Rule identifiers are interpolated into rule-set download URLs (e.g. `${BASE}${site}.srs`).
 // To prevent SSRF / URL-injection (CWE-918) via user-supplied customRules, restrict
 // site/ip identifiers to a conservative charset matching upstream rule-set filenames:
-// letters, digits, hyphen, underscore, dot. We also reject `..` sequences and any
-// leading dot to prevent path traversal within the base URL path.
-const SAFE_RULE_ID_RE = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+// letters, digits, hyphen, underscore, dot, `!`, and `@`. Leading dots and `..`
+// are rejected to prevent path traversal within the base URL path.
+const SAFE_RULE_ID_RE = /^[A-Za-z0-9_!@-]+(?:\.[A-Za-z0-9_!@-]+)*$/;
 
 function sanitizeRuleIds(values) {
 	return toStringArray(values).filter(v => SAFE_RULE_ID_RE.test(v) && !v.includes('..'));
@@ -48,7 +48,7 @@ export function getOutbounds(selectedRuleNames) {
 
 // Helper function to generate rules based on selected rule names
 export function generateRules(selectedRules = [], customRules = []) {
-	if (typeof selectedRules === 'string' && PREDEFINED_RULE_SETS[selectedRules]) {
+	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
 		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
 	}
 
@@ -97,7 +97,7 @@ export function getDomainRuleBatches(rules) {
 }
 
 export function generateRuleSets(selectedRules = [], customRules = []) {
-	if (typeof selectedRules === 'string' && PREDEFINED_RULE_SETS[selectedRules]) {
+	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
 		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
 	}
 
@@ -146,7 +146,7 @@ export function generateRuleSets(selectedRules = [], customRules = []) {
 
 // Generate rule sets for Clash using .mrs format
 export function generateClashRuleSets(selectedRules = [], customRules = [], useMrs = true) {
-	if (typeof selectedRules === 'string' && PREDEFINED_RULE_SETS[selectedRules]) {
+	if (typeof selectedRules === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, selectedRules)) {
 		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
 	}
 

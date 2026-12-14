@@ -68,7 +68,6 @@ describe('GET /subconverter', () => {
         const text = await res.text();
 
         // comprehensive includes all rules
-        expect(text).toContain('GEOSITE,category-ads-all');
         expect(text).toContain('GEOSITE,category-ai-!cn');
         expect(text).toContain('GEOSITE,google');
         expect(text).toContain('GEOSITE,bilibili');
@@ -120,14 +119,15 @@ describe('GET /subconverter', () => {
         expect(text).toContain('[]FINAL');
     });
 
-    it('maps Ad Block to REJECT', async () => {
+    it('emits a custom REJECT rule without creating a proxy group', async () => {
         const app = createTestApp();
-        const rules = JSON.stringify(['Ad Block', 'Google']);
-        const res = await app.request(`http://localhost/subconverter?selectedRules=${encodeURIComponent(rules)}`);
+        const rules = JSON.stringify([{ name: 'REJECT', site: ['category-ads-all'] }]);
+        const res = await app.request(`http://localhost/subconverter?customRules=${encodeURIComponent(rules)}`);
+        expect(res.status).toBe(200);
         const text = await res.text();
 
-        // Ad Block group should have REJECT as first option
-        expect(text).toMatch(/custom_proxy_group=.*广告拦截.*select.*\[]REJECT/);
+        expect(text).toContain('ruleset=REJECT,[]GEOSITE,category-ads-all');
+        expect(text).not.toMatch(/^custom_proxy_group=REJECT`/m);
     });
 
     it('maps Private and Location:CN to DIRECT', async () => {

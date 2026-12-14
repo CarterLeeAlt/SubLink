@@ -18,6 +18,10 @@ const SINGBOX_NON_PROXY_TYPES = new Set(['direct', 'block', 'dns', 'selector', '
  */
 const SINGBOX_GROUP_TYPES = new Set(['selector', 'urltest']);
 
+export function isEmptyDirectOutbound(outbound) {
+    return outbound?.type === 'direct' && Object.keys(outbound).every(key => key === 'type' || key === 'tag');
+}
+
 // sing-box spells SS plugins the SIP003 way ("obfs-local", "obfs=http;..."),
 // while the IR and every builder expect Clash's name and plugin-opts map.
 function normalizeSingboxOutbound(outbound) {
@@ -38,6 +42,9 @@ export function parseSingboxJson(content) {
     try {
         const parsed = JSON.parse(content);
         if (parsed && typeof parsed === 'object' && Array.isArray(parsed.outbounds)) {
+            const aliasDirectTags = new Set(parsed.outbounds
+                .filter(outbound => isEmptyDirectOutbound(outbound) && typeof outbound.tag === 'string' && outbound.tag !== 'DIRECT')
+                .map(outbound => outbound.tag));
             const proxies = parsed.outbounds.filter(o =>
                 o && typeof o === 'object' &&
                 o.server && o.type &&
@@ -45,7 +52,10 @@ export function parseSingboxJson(content) {
             ).map(normalizeSingboxOutbound);
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
+                const directOutbounds = configOverrides.outbounds.filter(outbound => outbound?.type === 'direct' && !isEmptyDirectOutbound(outbound));
                 delete configOverrides.outbounds;
+                delete configOverrides.__directOutbounds;
+                if (directOutbounds.length > 0) configOverrides.__directOutbounds = directOutbounds;
 
                 // Extract selector/urltest outbounds and convert to Clash proxy-groups format
                 const proxyGroups = parsed.outbounds
@@ -55,6 +65,30 @@ export function parseSingboxJson(content) {
 
                 if (proxyGroups.length > 0) {
                     configOverrides['proxy-groups'] = proxyGroups;
+                }
+
+                if (aliasDirectTags.size > 0) {
+                    // Empty direct aliases have no dial options to preserve under their original tags.
+                    const rewrite = (record, field) => {
+                        if (aliasDirectTags.has(record?.[field])) record[field] = 'DIRECT';
+                    };
+                    for (const group of proxyGroups) {
+                        if (Array.isArray(group.proxies)) {
+                            group.proxies = group.proxies.map(tag => aliasDirectTags.has(tag) ? 'DIRECT' : tag);
+                        }
+                    }
+                    const route = configOverrides.route;
+                    rewrite(route, 'final');
+                    if (Array.isArray(route?.rules)) route.rules.forEach(rule => rewrite(rule, 'outbound'));
+                    if (Array.isArray(route?.rule_set)) route.rule_set.forEach(ruleSet => rewrite(ruleSet, 'download_detour'));
+                    const dnsServers = configOverrides.dns?.servers;
+                    if (Array.isArray(dnsServers)) dnsServers.forEach(server => rewrite(server, 'detour'));
+                    if (Array.isArray(configOverrides.http_clients)) {
+                        configOverrides.http_clients.forEach(client => rewrite(client, 'detour'));
+                    }
+                    rewrite(configOverrides.experimental?.clash_api, 'external_ui_download_detour');
+                    proxies.forEach(proxy => rewrite(proxy, 'detour'));
+                    directOutbounds.forEach(outbound => rewrite(outbound, 'detour'));
                 }
 
                 return {
@@ -220,13 +254,39 @@ export function parseSurgeIni(content) {
     return null;
 }
 
+function splitSurgeGroupParts(value) {
+    const parts = [];
+    let start = 0;
+    let quoted = false;
+    for (let index = 0; index < value.length; index++) {
+        const character = value[index];
+        if (character === '"') quoted = !quoted;
+        if (character === ',' && !quoted) {
+            parts.push(value.slice(start, index));
+            start = index + 1;
+        }
+    }
+    parts.push(value.slice(start));
+    return parts;
+}
+
+export function parseSurgeGroupListOption(value) {
+    if (typeof value !== 'string') return [];
+    return value.trim().replace(/^"(.*)"$/, '$1').split(',').map(name => name.trim()).filter(Boolean);
+}
+
+export function formatSurgeGroupListOption(names) {
+    const value = names.join(', ');
+    return /[,"]/.test(value) ? `"${value}"` : value;
+}
+
 /**
  * Parse Surge proxy-group line into Clash-compatible object
  * Format: "GroupName = type, Node1, Node2, key=value, ..."
  * @param {string} line - Surge proxy-group line
  * @returns {object|null} - Clash proxy-group object
  */
-function parseSurgeProxyGroupLine(line) {
+export function parseSurgeProxyGroupLine(line) {
     if (!line || typeof line !== 'string') {
         return null;
     }
@@ -238,7 +298,7 @@ function parseSurgeProxyGroupLine(line) {
     }
 
     const [, name, type, rest] = match;
-    const parts = (rest || '').split(/,\s*/).filter(p => p.trim());
+    const parts = splitSurgeGroupParts(rest ?? '');
 
     // Separate proxy list from extra parameters
     const proxies = [];
@@ -256,10 +316,13 @@ function parseSurgeProxyGroupLine(line) {
         }
     }
 
+    const surgeType = type.toLowerCase();
     const group = {
         name: name.trim(),
-        type: type.toLowerCase() === 'url-test' ? 'url-test' : 'select',
-        proxies
+        type: ['url-test', 'fallback'].includes(surgeType) ? surgeType : 'select',
+        proxies,
+        surgeType,
+        ...(Object.keys(extras).length > 0 ? { surgeOptions: extras } : {})
     };
 
     // Add url-test specific fields
@@ -271,6 +334,15 @@ function parseSurgeProxyGroupLine(line) {
     }
 
     return group;
+}
+
+export function hasSurgeExternalMembers(group) {
+    const options = group.surgeOptions;
+    return Boolean(options?.['policy-path'] || [true, 'true', '1'].includes(options?.['include-all-proxies']));
+}
+
+export function hasSurgeDynamicMembers(group) {
+    return hasSurgeExternalMembers(group) || parseSurgeGroupListOption(group.surgeOptions?.['include-other-group']).length > 0;
 }
 
 /**
