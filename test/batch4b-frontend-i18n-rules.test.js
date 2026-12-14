@@ -102,6 +102,56 @@ describe('rule selection and translations', () => {
         for (const line of expected[route]) expect(empty).toContain(line);
         if (route === 'clash') expect(yaml.load(empty)['rule-providers'] ?? {}).toEqual({});
     });
+
+    it.each(['clash', 'singbox', 'surge', 'subconverter'])('routes Plasma One and Binance fallback domains to Financial ahead of Non-China in /%s', async (route) => {
+        const app = createApp();
+        const params = new URLSearchParams({ config: node, selectedRules: 'balanced', lang: 'en-US' });
+        const response = await app.request(`/${route}?${params}`);
+        expect(response.status).toBe(200);
+        const text = await response.text();
+        const financial = t('outboundNames.Financial');
+        const nonChina = t('outboundNames.Non-China');
+        const fallback = t('outboundNames.Fall Back');
+        const domains = ['plasma-one.tech', 'privy.io', 'binance.click'];
+
+        if (route === 'singbox') {
+            const { route: routing } = JSON.parse(text);
+            const financialIdx = routing.rules.findIndex(
+                rule => rule.outbound === financial && Array.isArray(rule.domain_suffix) && domains.every(d => rule.domain_suffix.includes(d))
+            );
+            const nonChinaIdx = routing.rules.findIndex(rule => rule.outbound === nonChina);
+            expect(financialIdx).toBeGreaterThan(-1);
+            expect(nonChinaIdx).toBeGreaterThan(financialIdx);
+            expect(routing.final).toBe(fallback);
+            return;
+        }
+
+        if (route === 'clash') {
+            const parsed = yaml.load(text);
+            const nonChinaIdx = parsed.rules.findIndex(rule => rule.endsWith(`,${nonChina}`));
+            const matchIdx = parsed.rules.indexOf(`MATCH,${fallback}`);
+            expect(nonChinaIdx).toBeGreaterThan(-1);
+            expect(matchIdx).toBeGreaterThan(nonChinaIdx);
+            for (const domain of domains) {
+                const idx = parsed.rules.indexOf(`DOMAIN-SUFFIX,${domain},${financial}`);
+                expect(idx).toBeGreaterThan(-1);
+                expect(idx).toBeLessThan(nonChinaIdx);
+            }
+            return;
+        }
+
+        const expectedLine = route === 'surge'
+            ? (domain) => `DOMAIN-SUFFIX,${domain},${financial}`
+            : (domain) => `ruleset=${financial},[]DOMAIN-SUFFIX,${domain}`;
+        const nonChinaMarker = route === 'surge' ? `,${nonChina}` : `ruleset=${nonChina},`;
+        const nonChinaPos = text.indexOf(nonChinaMarker);
+        expect(nonChinaPos).toBeGreaterThan(-1);
+        for (const domain of domains) {
+            const pos = text.indexOf(expectedLine(domain));
+            expect(pos).toBeGreaterThan(-1);
+            expect(pos).toBeLessThan(nonChinaPos);
+        }
+    });
 });
 
 describe('form state', () => {

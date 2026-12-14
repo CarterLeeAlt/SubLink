@@ -94,12 +94,15 @@ export const UNIFIED_RULES = [
 		// Crypto exchanges and stablecoin neobanks have no upstream geosite list,
 		// so they are inlined rather than waiting for a rule-set update.
 		domain_suffix: [
+			'binance.click',
 			'bitget.com',
 			'bitget.cloud',
 			'kast.xyz',
 			'kastfinance.com',
 			'plasma.org',
 			'plasma.to',
+			'plasma-one.tech',
+			'privy.io',
 			'payward.com',
 			'krak.app'
 		],
