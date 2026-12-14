@@ -66,7 +66,7 @@ export const formLogicFn = () => {
                 ua: false          // User Agent
             },
             selectedRules: [],
-            selectedPredefinedRule: 'minimal',
+            selectedPredefinedRule: 'balanced',
             customRules: [],
             customRulesValid: true,
             subconverterCopied: false,

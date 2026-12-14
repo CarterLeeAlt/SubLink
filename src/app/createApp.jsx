@@ -195,9 +195,11 @@ export function createApp(bindings = {}) {
             const rawSelectedRules = c.req.query('selectedRules');
             let selectedRules;
 
-            if (Object.hasOwn(PREDEFINED_RULE_SETS, rawSelectedRules)) {
+            if (!rawSelectedRules) {
+                selectedRules = PREDEFINED_RULE_SETS.balanced;
+            } else if (Object.hasOwn(PREDEFINED_RULE_SETS, rawSelectedRules)) {
                 selectedRules = PREDEFINED_RULE_SETS[rawSelectedRules];
-            } else if (rawSelectedRules) {
+            } else {
                 try {
                     const parsed = JSON.parse(rawSelectedRules);
                     if (Array.isArray(parsed)) {

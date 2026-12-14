@@ -28,11 +28,11 @@ describe('GET /subconverter', () => {
         expect(text).toContain('overwrite_original_rules=true');
     });
 
-    it('defaults to minimal when no selectedRules are provided', async () => {
+    it('defaults to balanced when no selectedRules are provided', async () => {
         const app = createTestApp();
         const res = await app.request('http://localhost/subconverter');
         const text = await res.text();
-        expect(text).toBe(await (await app.request('http://localhost/subconverter?selectedRules=minimal')).text());
+        expect(text).toBe(await (await app.request('http://localhost/subconverter?selectedRules=balanced')).text());
     });
 
     it('accepts minimal preset', async () => {

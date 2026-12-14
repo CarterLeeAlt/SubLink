@@ -75,9 +75,10 @@ describe('rule selection and translations', () => {
         };
         const empty = await request('[]');
         const omitted = await request();
-        expect(omitted).toBe(await request('minimal'));
+        const defaultPreset = route === 'subconverter' ? 'balanced' : 'minimal';
+        expect(omitted).toBe(await request(defaultPreset));
         const fallback = t('outboundNames.Fall Back');
-        for (const name of PREDEFINED_RULE_SETS.minimal.map(key => t(`outboundNames.${key}`))) {
+        for (const name of PREDEFINED_RULE_SETS[defaultPreset].map(key => t(`outboundNames.${key}`))) {
             expect(omitted).toContain(name);
             expect(empty).not.toContain(name);
         }
@@ -104,6 +105,12 @@ describe('rule selection and translations', () => {
 });
 
 describe('form state', () => {
+    it('defaults to the balanced rule preset on initial load', () => {
+        const { form } = setupForm();
+        expect(form.selectedPredefinedRule).toBe('balanced');
+        expect(form.selectedRules).toEqual(PREDEFINED_RULE_SETS.balanced);
+    });
+
     it('ignores an older resolve response while a newer resolve is pending', async () => {
         const { form } = setupForm();
         const oldResponse = Promise.withResolvers();
