@@ -137,18 +137,22 @@ export function convertSurgeProxyToObject(line) {
             };
         }
 
-        case 'vmess':
+        case 'vmess': {
+            const alterId = [params.alterId, params['alter-id'], params.alter_id]
+                .map(value => /^\d+$/.test(value?.trim() ?? '') ? Number(value) : NaN)
+                .find(Number.isSafeInteger);
             return {
                 ...common,
                 type,
                 uuid: params.username || params.uuid,
-                alter_id: parseSurgeBool(params['vmess-aead']) === false ? 1 : 0,
+                alter_id: alterId ?? (parseSurgeBool(params['vmess-aead']) === false ? 1 : 0),
                 security: params['encrypt-method'] || params.cipher || params.security || 'auto',
                 network: 'tcp',
                 tcp_fast_open: tfo,
                 tls: buildTls(),
                 transport: buildTransport()
             };
+        }
 
         case 'vless': {
             const transport = buildTransport();

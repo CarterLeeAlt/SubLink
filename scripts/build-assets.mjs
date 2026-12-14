@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -28,7 +29,7 @@ const files = [
     ['js-yaml/dist/js-yaml.min.js', 'js-yaml.min.js'],
     ...['fa-solid-900.woff2', 'fa-brands-400.woff2'].map((font) => [
         path.join(fontawesome, 'webfonts', font),
-        path.join('fontawesome/webfonts', font)
+        `fontawesome/webfonts/${font}`
     ])
 ];
 
@@ -45,6 +46,13 @@ await Promise.all([
     buildQrcode(),
     buildFontAwesomeCss()
 ]);
+
+const outputs = ['app.css', 'fontawesome/css/all.min.css', 'qrcode.min.js', 'form.min.js', ...files.map(([, destination]) => destination)];
+const manifest = Object.fromEntries(await Promise.all(outputs.map(async (filename) => {
+    const bytes = await readFile(path.join(assets, filename));
+    return [filename, createHash('sha256').update(bytes).digest('hex').slice(0, 8)];
+})));
+await writeFile(path.join(assets, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 
 async function buildQrcode() {
     const qrcodeDir = path.join(modules, 'qrcode-generator');

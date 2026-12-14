@@ -276,6 +276,9 @@ export const formLogicFn = () => {
                     if (!configId) {
                         throw new Error('Missing config ID');
                     }
+                    if (this.generatedLinks && configId !== this.currentConfigId) {
+                        this.resetLinkResults();
+                    }
                     this.currentConfigId = configId;
                     this.updateConfigIdInUrl(configId);
 
@@ -595,7 +598,6 @@ export const formLogicFn = () => {
 
             // Populate form fields from parsed URL
             populateFormFromUrl(url) {
-                this.cancelPendingConfigSave();
                 this.resetLinkResults();
                 this.customShortCode = '';
                 const params = url.searchParams;
@@ -632,9 +634,6 @@ export const formLogicFn = () => {
                     (explicitClashUi === null && Boolean(this.externalController || this.externalUiDownloadUrl));
 
                 this.customUA = params.get('ua') || '';
-                this.configType = 'singbox';
-                this.configEditor = '';
-                this.resetConfigValidation();
                 this.currentConfigId = params.get('configId') || '';
                 this.updateConfigIdInUrl(this.currentConfigId || null);
 

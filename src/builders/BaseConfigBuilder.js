@@ -4,6 +4,7 @@ import { createTranslator } from '../i18n/index.js';
 import { generateRules, getOutbounds } from '../config/index.js';
 import { InvalidConfigError } from '../services/errors.js';
 import { addCycleFreeMembers, normalizeGroupName } from './helpers/groupNameUtils.js';
+import { getRemoteClashOverrides, isValidClashProxy } from './helpers/clashConfigUtils.js';
 
 export class BaseConfigBuilder {
     constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = false, selectedRules = undefined) {
@@ -25,6 +26,10 @@ export class BaseConfigBuilder {
         this.subscriptionTarget = null;
         this.proxySources = new WeakMap();
         this.configSources = [];
+        this.protectedProviderNames = new Set(Object.keys(this.config?.['proxy-providers'] ?? {}));
+        this.protectedProxyGroupNames = (this.config?.['proxy-groups'] ?? [])
+            .filter(group => typeof group?.name === 'string')
+            .map(group => group.name);
     }
 
     async build() {
@@ -41,7 +46,7 @@ export class BaseConfigBuilder {
             this.proxySources.set(item, source);
             parsedItems.push(item);
         };
-        const addConfig = (result) => {
+        const addConfig = (result, overrides = result.config) => {
             const source = { type: result.type, droppedNames: new Set(result.droppedNames) };
             this.configSources.push(source);
             if (result.type !== this.getSupportedConfigFormat()) {
@@ -49,7 +54,7 @@ export class BaseConfigBuilder {
                     if (outbound.tag !== 'DIRECT') source.droppedNames.add(outbound.tag);
                 }
             }
-            this.applyConfigOverrides(result.config, result.type, source);
+            this.applyConfigOverrides(overrides, result.type, source);
             for (const proxy of result.proxies ?? []) {
                 if (proxy?.tag) addItem(proxy, source);
             }
@@ -122,7 +127,14 @@ export class BaseConfigBuilder {
                                 throw new InvalidConfigError('Upstream subscription has no valid nodes');
                             }
                             if (result?.type) {
-                                addConfig(result);
+                                const overrides = result.type === 'yamlConfig' && this.subscriptionTarget === 'mihomo'
+                                    ? getRemoteClashOverrides(result, {
+                                        currentProviders: this.config?.['proxy-providers'],
+                                        protectedProviderNames: this.protectedProviderNames,
+                                        protectedProxyGroupNames: this.protectedProxyGroupNames
+                                    })
+                                    : result.config;
+                                addConfig(result, overrides);
                             } else if (Array.isArray(result)) {
                                 await addList(result, {}, 'Unsupported node in upstream subscription');
                             }
@@ -165,13 +177,14 @@ export class BaseConfigBuilder {
     /**
      * Extract node names from an already-fetched provider subscription.
      * Names are only used to enumerate countries for group filters; the nodes
-     * themselves stay remote. Best-effort: provider mode must not fail here.
+     * themselves stay remote. Strict targets also require a usable proxy source.
      */
     async collectProviderNodeNames(content) {
         try {
             const { parseSubscriptionContent } = await import('../parsers/subscription/subscriptionContentParser.js');
             const result = parseSubscriptionContent(content, { target: this.subscriptionTarget });
-            const proxies = Array.isArray(result?.proxies) ? result.proxies : [];
+            let proxies = result?.proxies ?? [];
+            if (this.subscriptionTarget === 'mihomo') proxies = proxies.filter(proxy => isValidClashProxy(proxy.node));
             if (this.strictInput && proxies.length === 0) throw new InvalidConfigError('Upstream proxy provider has no valid nodes');
             proxies.forEach(proxy => {
                 const name = proxy?.tag ?? proxy?.name;

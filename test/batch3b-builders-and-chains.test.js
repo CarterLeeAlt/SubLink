@@ -599,6 +599,12 @@ describe('batch 3B protocol serialization', () => {
         expect(findProxy(surge, 'Hy2').includes('skip-cert-verify=true')).toBe(insecure);
     });
 
+    it.each(['AA:BB', 'a'.repeat(63), 'g'.repeat(64), 'a'.repeat(65)])('omits invalid Surge Hy2 certificate SHA-256 %s', async pin => {
+        const result = await build('surge', `hy2://fixture@hy.example:443?pinSHA256=${encodeURIComponent(pin)}#Hy2`);
+        expect(findProxy(result, 'Hy2')).toContain('hysteria2, hy.example, 443');
+        expect(findProxy(result, 'Hy2')).not.toContain('server-cert-fingerprint-sha256');
+    });
+
     it.each(['fast-open=true', 'recv_window_conn=1000'])('rejects Hy2 %s for Mihomo conversion', async parameter => {
         await expect(build('clash', `hy2://fixture@hy.example:443?${parameter}#Hy2`)).rejects.toThrow(/recv_window_conn\/fast-open/);
     });
@@ -672,6 +678,20 @@ describe('batch 3B protocol serialization', () => {
         expect(findProxy(mihomoRoundTrip, 'TUIC')).toMatchObject({ 'reduce-rtt': true, 'disable-sni': false });
     });
 
+    it.each([{ token: 'v4-token' }, { uuid, password: '' }, { uuid: '', password }])('prunes Surge TUIC without v5 credentials %j', async credentials => {
+        const input = JSON.stringify({ outbounds: [
+            { type: 'tuic', tag: 'Invalid', server: 'tuic.example', server_port: 443, ...credentials },
+            singboxGroup('Imported', 'Invalid'), singboxSS('Dependent', 'exit.example', 'Imported'),
+            singboxSS('Keep', 'keep.example')
+        ] });
+        const result = await build('surge', input);
+        expect(result.text).toContain('# Invalid - Unsupported proxy type: tuic');
+        expect(findProxy(result, 'Invalid')).toBeUndefined();
+        expect(findProxy(result, 'Dependent')).toBeUndefined();
+        expect(result.groups.some(group => group?.name === 'Imported')).toBe(false);
+        expect(findProxy(result, 'Keep')).toBeDefined();
+    });
+
     it('emits integer AnyTLS durations for Mihomo and serializes v2ray-plugin mux for sing-box', async () => {
         const input = JSON.stringify({ outbounds: [
             { type: 'anytls', tag: 'AnyTLS', server: 'anytls.example', server_port: 443, password,
@@ -709,16 +729,16 @@ describe('batch 3B protocol serialization', () => {
         expect(findProxy(result, 'Single')).toMatch(/, alpn=h2$/);
     });
 
-    it('preserves native Reality nodes through deduplication and group merging', async () => {
+    it('preserves pasted Reality nodes through deduplication and user group merging', async () => {
         const option = 'support-x25519mlkem768';
         const reality = { name: 'Default', type: 'vless', server: 'reality.example', port: 443, uuid, tls: true,
             'reality-opts': { 'public-key': 'fixture-key' } };
         const explicit = (name, value) => ({ ...reality, name, 'reality-opts': { ...reality['reality-opts'], [option]: value } });
-        const input = stubSubscriptions({ 'https://reality.example/subscription': yaml.dump({
+        const input = yaml.dump({
             proxies: [reality, explicit('Explicit', true), explicit('Disabled', false)],
             'proxy-groups': [clashGroup('User Reality', 'Explicit', 'Disabled')],
             'proxy-providers': { local: { type: 'inline', payload: [{ ...reality, name: 'Payload' }] } }
-        }) });
+        });
         const result = await build('clash', input);
         expect(result.proxies.map(node => [node.name, node['reality-opts'][option]])).toEqual([
             ['Default', true], ['Explicit', true], ['Disabled', false]

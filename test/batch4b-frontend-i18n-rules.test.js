@@ -18,14 +18,14 @@ const surgeIni = '[General] ; comment\nloglevel = notify // comment\n[Proxy]\nTe
 const t = createTranslator('en-US');
 const subscription = (params = {}) => new URL(`/clash?${new URLSearchParams({ config: node, ...params })}`, origin);
 
-function setupForm({ lang, path = '/' } = {}) {
+function setupForm({ lang, path = '/', draft = {} } = {}) {
     const location = new URL(path, origin);
     const window = Object.assign(new EventTarget(), {
         location, PREDEFINED_RULE_SETS, APP_LANG: lang, APP_TRANSLATIONS: translations['en-US'], jsyaml: yaml,
         history: { replaceState: vi.fn((_, __, url) => { location.href = new URL(url, location).href; }) }
     });
     vi.stubGlobal('window', window);
-    vi.stubGlobal('localStorage', { getItem: () => null });
+    vi.stubGlobal('localStorage', { getItem: key => draft[key] ?? null, setItem: vi.fn(), removeItem: vi.fn() });
     vi.stubGlobal('alert', vi.fn());
     vi.stubGlobal('confirm', vi.fn(() => true));
     vi.useFakeTimers();
@@ -202,8 +202,9 @@ describe('form state', () => {
         expect(form).toMatchObject({ input: '', generatedLinks: null, shortenedLinks: null, shortening: false });
     });
 
-    it('restores named and explicit selections and resets old advanced fields', async () => {
-        const { form, editor, window } = setupForm({ path: '/?configId=surge_old' });
+    it('restores subscription options while keeping the local base config draft', async () => {
+        const draft = { configEditor: '[General]\nloglevel = notify', configType: 'surge' };
+        const { form, editor, window } = setupForm({ path: '/?configId=surge_old', draft });
         form.populateFormFromUrl(subscription({
             selectedRules: 'comprehensive', customRules: JSON.stringify(customRules), ua: 'Old UA',
             configId: 'surge_saved', group_by_country: 'true', include_auto_select: 'true', external_controller: 'example.com:9090',
@@ -214,17 +215,18 @@ describe('form state', () => {
         expect(editor).toMatchObject({ mode: 'json', rules: customRules });
         expect(form).toMatchObject({ showAdvanced: true, currentConfigId: 'surge_saved', enableClashUI: true });
         expect(window.location.searchParams.get('configId')).toBe('surge_saved');
-        form.configEditor = '[General]\nloglevel = notify';
-        form.configType = 'surge';
         form.configValidationState = 'success';
 
-        form.populateFormFromUrl(subscription());
+        form.input = subscription().href;
+        expect(await form.tryParseSubscriptionUrl(form.input)).toBe('populated');
         expect(form).toMatchObject({
             selectedPredefinedRule: 'minimal', selectedRules: PREDEFINED_RULE_SETS.minimal, customRules: [], customUA: '',
             currentConfigId: '', groupByCountry: false, includeAutoSelect: false, enableClashUI: false,
-            externalController: '', externalUiDownloadUrl: '', showAdvanced: false, configEditor: '',
-            configType: 'singbox', configValidationState: ''
+            externalController: '', externalUiDownloadUrl: '', showAdvanced: false, ...draft, configValidationState: 'success'
         });
+        expect(localStorage.setItem.mock.calls.map(([key]) => key)).not.toContain('configEditor');
+        expect(localStorage.setItem.mock.calls.map(([key]) => key)).not.toContain('configType');
+        expect(localStorage.removeItem).not.toHaveBeenCalled();
         expect(window.location.searchParams.has('configId')).toBe(false);
         expect(editor).toMatchObject({ mode: 'form', rules: [], jsonError: null, jsonValid: false });
 
@@ -345,24 +347,56 @@ describe('form state', () => {
         expect(form.generatedLinks.xray).toContain('/xray?');
     });
 
-    it('discards a stale saveBaseConfig response after URL population clears configId', async () => {
-        const { form, window } = setupForm();
-        let resolveSave;
-        vi.stubGlobal('fetch', vi.fn(() => new Promise(resolve => { resolveSave = resolve; })));
-        form.configType = 'singbox';
-        form.configEditor = '{"log":{"level":"info"}}';
+    it('completes a pending base config save after a pasted URL clears the old configId', async () => {
+        const draft = { configType: 'singbox', configEditor: '{"log":{"level":"info"}}' };
+        const { form, window } = setupForm({ path: '/?configId=clash_old', draft });
+        const save = Promise.withResolvers();
+        vi.stubGlobal('fetch', vi.fn(() => save.promise));
         const pendingSave = form.saveBaseConfig();
         form.customShortCode = 'occupied-code';
 
-        form.populateFormFromUrl(new URL(`${origin}/clash?${new URLSearchParams({ config: node })}`));
-        expect(form.currentConfigId).toBe('');
-        expect(form.customShortCode).toBe('');
+        form.input = subscription().href;
+        expect(await form.tryParseSubscriptionUrl(form.input)).toBe('populated');
+        expect(form).toMatchObject({ ...draft, currentConfigId: '', customShortCode: '', savingConfig: true });
+        expect(window.location.searchParams.has('configId')).toBe(false);
 
-        resolveSave(new Response('singbox_stale'));
+        save.resolve(new Response('singbox_saved'));
         await pendingSave;
-        expect(form.currentConfigId).toBe('');
-        expect(form.savingConfig).toBe(false);
-        expect(window.history.replaceState).toHaveBeenLastCalledWith({}, '', '/');
+        expect(form).toMatchObject({ ...draft, currentConfigId: 'singbox_saved', savingConfig: false });
+        expect(window.location.searchParams.get('configId')).toBe('singbox_saved');
+    });
+
+    it.each(['clash_saved', 'clash_imported'])('keeps only current links when a pending save returns %s', async configId => {
+        const importedId = 'clash_imported';
+        const draft = { configType: 'clash', configEditor: 'mode: global' };
+        const { form, window } = setupForm({ path: '/?configId=clash_initial', draft });
+        const save = Promise.withResolvers();
+        const shorten = Promise.withResolvers();
+        vi.stubGlobal('fetch', vi.fn().mockReturnValueOnce(save.promise).mockReturnValueOnce(shorten.promise));
+        const pendingSave = form.saveBaseConfig();
+
+        form.input = subscription({ configId: importedId }).href;
+        await form.submitForm();
+        expect(new URL(form.generatedLinks.clash).searchParams.get('configId')).toBe(importedId);
+        const pendingShorten = form.shortenLinks();
+
+        save.resolve(new Response(configId));
+        await pendingSave;
+        expect(window.location.searchParams.get('configId')).toBe(configId);
+        expect(form).toMatchObject({ ...draft, currentConfigId: configId, savingConfig: false });
+
+        shorten.resolve(new Response('short-code'));
+        await pendingShorten;
+        expect(form.shortening).toBe(false);
+        if (configId === importedId) {
+            expect(new URL(form.generatedLinks.clash).searchParams.get('configId')).toBe(configId);
+            expect(form.shortenedLinks.clash).toBe(`${origin}/c/short-code`);
+        } else {
+            expect(form.generatedLinks).toBeNull();
+            expect(form.shortenedLinks).toBeNull();
+            await form.submitForm();
+            expect(new URL(form.generatedLinks.clash).searchParams.get('configId')).toBe(configId);
+        }
     });
 
     it('immediately restores the Convert button when input is cleared or changed during an in-flight resolve', async () => {
@@ -426,7 +460,7 @@ describe('delivered browser script', () => {
 
     it('escapes data, loads the bundle synchronously and gates copy success on the clipboard Promise', async () => {
         const html = String(Form({ t: key => key === 'confirmClearAll' ? '</script><script>bad' : t(key), lang: 'en-US' }));
-        expect(html).toMatch(/<\/script>\s*<script src="\/assets\/form\.min\.js"><\/script>/);
+        expect(html).toMatch(/<\/script>\s*<script src="\/assets\/form\.min\.js\?v=[0-9a-f]{8}"><\/script>/);
         expect(html).toContain('\\u003c/script>\\u003cscript>bad');
         expect(html).not.toMatch(/formLogicFn\.toString|__name|function customRulesData/);
         expect(html).toMatch(/writeText\([^;]+?\)\.then\(\(\) =&gt; \{ copied =/);

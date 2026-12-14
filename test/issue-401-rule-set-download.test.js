@@ -105,9 +105,9 @@ describe('sing-box version tier resolution', () => {
         config: { configTtlSeconds: 60, shortLinkTtlSeconds: null }
     });
 
-    const fetchConfig = (query = '', headers) => {
+    const fetchConfig = (query = '', headers, input = vmessUrl) => {
         const app = createTestApp();
-        return app.request(`http://localhost/singbox?config=${encodeURIComponent(vmessUrl)}${query}`, { headers });
+        return app.request(`http://localhost/singbox?config=${encodeURIComponent(input)}${query}`, { headers });
     };
 
     it('returns the 1.14 shape for sb_ver=1.14', async () => {
@@ -144,6 +144,29 @@ describe('sing-box version tier resolution', () => {
                 expect(rs.download_detour).toBe('DIRECT');
             }
         });
+    });
+
+    it.each([
+        ['&singbox_version=1.11.0', undefined, false, false],
+        ['&singbox_version=1.12.0', undefined, false, false],
+        ['&singbox_version=1.13.0', undefined, true, false],
+        ['', { 'User-Agent': 'sing-box/1.13.0' }, true, false],
+        ['&singbox_version=1.14.0', undefined, true, true]
+    ])('gates native TLS pins and rule-set downloads by version (%s, %j)', async (query, headers, keepsPin, modern) => {
+        const pin = [btoa('a'.repeat(32))];
+        const hysteria = { type: 'hysteria', tag: 'Hysteria1', server: 'hy.example', server_port: 443,
+            auth_str: 'fixture', up_mbps: 10, down_mbps: 20, tls: { enabled: true } };
+        const pinned = { type: 'hysteria2', tag: 'Pinned', server: 'hy2.example', server_port: 443, password: 'fixture',
+            tls: { enabled: true, certificate_public_key_sha256: pin } };
+        const res = await fetchConfig(query, headers, JSON.stringify({ outbounds: [hysteria, pinned] }));
+        expect(res.status).toBe(200);
+        const config = await res.json();
+        expect(config.outbounds.find(outbound => outbound.tag === hysteria.tag)).toEqual(hysteria);
+        expect(config.outbounds.find(outbound => outbound.tag === pinned.tag)).toEqual(keepsPin ? pinned : undefined);
+        const downloads = config.route.rule_set.filter(ruleSet => ruleSet.type === 'remote');
+        expect(downloads.length).toBeGreaterThan(0);
+        for (const ruleSet of downloads) expect(ruleSet.download_detour).toBe(modern ? undefined : 'DIRECT');
+        expect(config.route.default_http_client).toBe(modern ? 'rule-set-download' : undefined);
     });
 
     it('falls back to the safe 1.12 tier when no version is detectable', async () => {

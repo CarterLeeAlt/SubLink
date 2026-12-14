@@ -1,5 +1,6 @@
 import { html } from 'hono/html'
 import { APP_KEYWORDS } from '../constants.js';
+import { assetUrl } from './assetUrl.js';
 
 export const Layout = (props) => {
   const { title, children } = props
@@ -13,11 +14,11 @@ export const Layout = (props) => {
         <meta name="description" content="Convert and optimize your subscription links easily" />
         <meta name="keywords" content="${APP_KEYWORDS}" />
         <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-        <link rel="stylesheet" href="/assets/app.css" />
-        <link rel="stylesheet" href="/assets/fontawesome/css/all.min.css" />
-        <script src="/assets/qrcode.min.js"></script>
-        <script src="/assets/js-yaml.min.js"></script>
-        <script defer src="/assets/alpine.min.js" onerror="window.__alpineFailed=true"></script>
+        <link rel="stylesheet" href="${assetUrl('app.css')}" />
+        <link rel="stylesheet" href="${assetUrl('fontawesome/css/all.min.css')}" />
+        <script src="${assetUrl('qrcode.min.js')}"></script>
+        <script src="${assetUrl('js-yaml.min.js')}"></script>
+        <script defer src="${assetUrl('alpine.min.js')}" onerror="window.__alpineFailed=true"></script>
         <script>
           window.__alpineLoaded = false;
           document.addEventListener('alpine:init', () => { window.__alpineLoaded = true; });

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import { createApp } from '../src/app/createApp.jsx';
@@ -10,6 +11,7 @@ import { UpstashKVAdapter } from '../src/adapters/kv/upstashKv.js';
 import { createNodeRuntime } from '../src/runtime/node.js';
 import { createVercelRuntime } from '../src/runtime/vercel.js';
 import { normalizeRuntime } from '../src/runtime/runtimeConfig.js';
+import manifest from '../public/assets/manifest.json' with { type: 'json' };
 
 vi.mock('ioredis', () => ({
     default: class Redis {
@@ -33,7 +35,7 @@ const assetPaths = {
 describe('Local frontend assets', () => {
     const app = createApp({ assetFetcher: createFileAssetFetcher('public') });
 
-    it('loads all six entry points from the same origin', async () => {
+    it('loads all six content-versioned entry points from the same origin', async () => {
         const response = await app.request('/');
         expect(response.status).toBe(200);
         const html = await response.text();
@@ -42,20 +44,23 @@ describe('Local frontend assets', () => {
         const resources = [...scriptTags, ...stylesheetTags].map((tag) => tag.match(/\b(?:src|href)\s*=\s*["']?([^\s"'>]+)/i)[1]);
 
         expect(resources).toHaveLength(6);
-        expect(resources).toEqual(expect.arrayContaining(Object.keys(assetPaths).filter((url) => !url.endsWith('.woff2'))));
-        expect(resources.every((resource) => resource.startsWith('/assets/'))).toBe(true);
+        expect(resources.sort()).toEqual(Object.keys(assetPaths).filter(url => !url.endsWith('.woff2'))
+            .map(url => `${url}?v=${manifest[url.slice('/assets/'.length)]}`).sort());
         expect(scriptTags.find((tag) => tag.includes('alpine.min.js'))).toMatch(/\bdefer\b[^>]*onerror="window\.__alpineFailed=true"/);
     });
 
-    it.each(Object.entries(assetPaths))('serves the generated %s with its MIME type', async (url, mime) => {
-        const file = await stat(`public${url}`);
-        expect(file.isFile()).toBe(true);
-        expect(file.size).toBeGreaterThan(0);
+    it.each(Object.entries(assetPaths))('serves the generated and versioned %s with its MIME type', async (url, mime) => {
+        const bytes = await readFile(`public${url}`);
+        expect(bytes.length).toBeGreaterThan(0);
+        const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 8);
+        expect(manifest[url.slice('/assets/'.length)]).toBe(hash);
 
-        const response = await app.request(url);
-        expect(response.status).toBe(200);
-        expect(response.headers.get('content-type')).toBe(mime);
-        expect((await response.arrayBuffer()).byteLength).toBe(file.size);
+        for (const resource of [url, `${url}?v=${hash}`]) {
+            const response = await app.request(resource);
+            expect(response.status).toBe(200);
+            expect(response.headers.get('content-type')).toBe(mime);
+            expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+        }
     });
 
     it('only references the two shipped icon fonts', async () => {
@@ -210,6 +215,7 @@ describe('Self-hosted operations', () => {
         expect(project.scripts['build:assets']).toBe('node scripts/build-assets.mjs');
         expect(project.scripts.build).toMatch(/^npm run build:assets && /);
         expect(project.scripts['build:node']).toMatch(/^npm run build:assets && /);
+        expect(project.scripts['check:clients']).toMatch(/^npm run build:assets && esbuild scripts\/check-clients\.js /);
         const dockerfile = await readFile('Dockerfile', 'utf8');
         expect(dockerfile).toContain('RUN npm run build:node');
         expect(dockerfile).toContain('COPY --from=builder /app/public ./public');

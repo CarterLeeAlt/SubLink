@@ -470,8 +470,8 @@ export const COUNTRY_DATA = {
 function countryNamePattern({ emoji, aliases = [] }) {
 	const patterns = [...aliases].sort((a, b) => b.length - a.length).map(alias => {
 		const escaped = alias.replace(/[\\^$*+?.()|[\]{}]/g, '\\$&');
-		if (/^[A-Za-z ]+$/.test(alias)) {
-			// Digits and underscores often separate aliases from node numbers.
+		if (alias.length <= 3 && /^[A-Za-z]+$/.test(alias)) {
+			// Short abbreviations otherwise match inside unrelated words.
 			return `(?:^|[^A-Za-z])${escaped}(?:$|[^A-Za-z])`;
 		}
 		return escaped;

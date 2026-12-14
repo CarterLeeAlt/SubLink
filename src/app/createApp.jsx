@@ -289,7 +289,8 @@ export function createApp(bindings = {}) {
             }
 
             const shortLinks = requireShortLinkService(services.shortLinks);
-            const code = await shortLinks.createShortLink(parsedUrl.search, shortCode);
+            const customCode = shortCode === null || shortCode === '' ? undefined : shortCode;
+            const code = await shortLinks.createShortLink(parsedUrl.search, customCode);
             return c.text(code);
         } catch (error) {
             return handleError(c, error, runtime.logger);
@@ -394,7 +395,7 @@ function readBuilderOptions(c, params) {
         ua: readUserAgent(c, params),
         groupByCountry: parseBooleanFlag(params.get('group_by_country')),
         includeAutoSelect: parseBooleanFlag(params.get('include_auto_select')),
-        enableClashUI: parseBooleanFlag(params.get('enable_clash_ui')),
+        enableClashUI: clashUiDisabled ? false : parseBooleanFlag(params.get('enable_clash_ui')) || undefined,
         externalController: clashUiDisabled ? null : params.get('external_controller'),
         externalUiDownloadUrl: clashUiDisabled ? null : params.get('external_ui_download_url'),
         configId: params.get('configId')
@@ -446,31 +447,10 @@ function parseSemverLike(value) {
     };
 }
 
-function isSingboxLegacyConfig(version) {
-    if (!version || Number.isNaN(version.major) || Number.isNaN(version.minor)) {
-        return false;
-    }
-    if (version.major !== 1) {
-        return version.major < 1;
-    }
-    return version.minor < 12;
-}
-
-// 1.14 swaps rule-set download_detour for http_client, which older clients
-// reject as an unknown field, so it needs its own config tier.
-function isSingboxModernConfig(version) {
-    if (!version || Number.isNaN(version.major) || Number.isNaN(version.minor)) {
-        return false;
-    }
-    if (version.major !== 1) {
-        return version.major > 1;
-    }
-    return version.minor >= 14;
-}
-
-function resolveSingboxConfigTier(version) {
-    if (isSingboxLegacyConfig(version)) return '1.11';
-    return isSingboxModernConfig(version) ? '1.14' : '1.12';
+function resolveSingboxConfigTier({ major, minor }) {
+    if (major < 1 || (major === 1 && minor < 12)) return '1.11';
+    if (major > 1 || minor >= 14) return '1.14';
+    return minor === 13 ? '1.13' : '1.12';
 }
 
 function resolveSingboxConfigVersion(requestedVersion, userAgent) {

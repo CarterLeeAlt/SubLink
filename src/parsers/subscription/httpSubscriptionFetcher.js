@@ -195,7 +195,7 @@ function decodeContent(text) {
 }
 
 function needsRealityMlkemDefault(options) {
-    return options != null && options['support-x25519mlkem768'] == null;
+    return Boolean(options?.['public-key']) && options['support-x25519mlkem768'] == null;
 }
 
 /**
@@ -220,15 +220,15 @@ function detectFormat(content, { wasEncoded = false } = {}) {
 
     try {
         const parsed = yaml.load(trimmed);
+        if (hasClashProxyProviders(parsed)) return 'clash-inline';
         if (Array.isArray(parsed?.proxies) && parsed.proxies.length > 0) {
             // A remote provider bypasses configuration overrides and node normalization.
-            const needsInline = wasEncoded || !Object.keys(parsed).every(key => key === 'proxies') ||
+            const needsInline = wasEncoded ||
                 parsed.proxies.some(node => (node != null && Object.hasOwn(node, 'dialer-proxy')) ||
                     needsRealityMlkemDefault(node?.['reality-opts']) ||
                     needsRealityMlkemDefault(node?.['xhttp-opts']?.['download-settings']?.['reality-opts']));
             return needsInline ? 'clash-inline' : 'clash';
         }
-        if (hasClashProxyProviders(parsed)) return 'clash-inline';
     } catch { /* Other supported content types are checked below. */ }
 
     if (/\[(General|Proxy|Rule|Proxy Group)\]/i.test(trimmed)) {

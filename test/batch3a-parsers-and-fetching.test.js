@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import yaml from 'js-yaml';
+import { createApp } from '../src/app/createApp.jsx';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
+import { CLASH_CONFIG } from '../src/config/clashConfig.js';
 import { generateSubconverterConfig } from '../src/config/subconverterConfig.js';
 import { ProxyParser } from '../src/parsers/ProxyParser.js';
 import { convertSurgeProxyToObject } from '../src/parsers/convertSurgeProxyToObject.js';
@@ -26,6 +28,15 @@ const PLAIN_CLASH = {
 const REALITY_NODE = { name: 'JP01', type: 'trojan', server: SERVER, port: 443, password: 'reality',
     'reality-opts': { 'public-key': 'sample-key' } };
 const PROVIDERS_ONLY = { 'proxy-providers': { nodes: { type: 'inline', payload: [REALITY_NODE] } } };
+const AIRPORT_CLASH = {
+    ...PLAIN_CLASH, port: 8001, 'socks-port': 8002, 'mixed-port': 8003, 'allow-lan': true, mode: 'global',
+    'log-level': 'debug', 'external-controller': '0.0.0.0:9999', 'external-ui': './airport-ui', secret: 'airport-secret',
+    tun: { enable: true }, sniffer: { enable: true },
+    dns: { enable: true, nameserver: ['114.114.114.114'], 'nameserver-policy': { 'rule-set:airport': '114.114.114.114' } },
+    'proxy-groups': [{ name: 'Airport', type: 'select', proxies: ['HK01'] }],
+    'rule-providers': { airport: { type: 'http', url: 'https://sub.example.com/rules.yaml' } },
+    rules: ['RULE-SET,airport,Airport', 'MATCH,Airport']
+};
 
 function toBase64Url(value) {
     return encodeBase64(value).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -37,9 +48,9 @@ function mockSubscription(content) {
     })));
 }
 
-async function buildClashFromRemote(content) {
+async function buildClashFromRemote(content, baseConfig = null) {
     mockSubscription(content);
-    const builder = new ClashConfigBuilder(URL, 'minimal', [], null, 'en-US', 'mihomo-test');
+    const builder = new ClashConfigBuilder(URL, 'minimal', [], baseConfig, 'en-US', 'mihomo-test');
     return yaml.load(await builder.build());
 }
 
@@ -83,7 +94,8 @@ describe('shared parser utilities', () => {
 describe('country name matching', () => {
     it.each([
         ['🇭🇰 01', 'HK'], ['HK_01', 'HK'], ['HK01', 'HK'], ['Japan01', 'JP'], ['日本高速', 'JP'], ['Node=HK_01', 'HK'],
-        ['plus', null], ['VJP123', null], ['antiJapan01', null]
+        ['JapanTokyo', 'JP'], ['SingaporeCentral', 'SG'], ['Hong KongCentral', 'HK'], ['US1', 'US'], ['HK_1', 'HK'],
+        ['plus', null], ['AUS', null], ['AWJP', null], ['VJP123', null]
     ])('groups %s consistently for node names and remote filters', (name, code) => {
         expect(parseCountryFromNodeName(name)?.code ?? null).toBe(code);
         const matched = Object.entries(COUNTRY_DATA).filter(([, country]) => {
@@ -141,12 +153,13 @@ describe('HTTP subscription decoding and provider selection', () => {
         ['plain node list', yaml.dump(PLAIN_CLASH), 'clash'],
         ['Base64', encodeBase64(yaml.dump(PLAIN_CLASH)), 'clash-inline'],
         ['percent-encoded list', encodeURIComponent(yaml.dump(PLAIN_CLASH)), 'clash-inline'],
-        ['groups', yaml.dump({ ...PLAIN_CLASH, 'proxy-groups': [] }), 'clash-inline'],
-        ['DNS', yaml.dump({ ...PLAIN_CLASH, dns: { enable: true } }), 'clash-inline'],
-        ['rules', yaml.dump({ ...PLAIN_CLASH, rules: ['MATCH,DIRECT'] }), 'clash-inline'],
+        ['full airport configuration', yaml.dump(AIRPORT_CLASH), 'clash'],
         ['providers alongside nodes', yaml.dump({ ...PLAIN_CLASH, ...PROVIDERS_ONLY }), 'clash-inline'],
         ['dialer-proxy', yaml.dump({ proxies: [{ ...PLAIN_CLASH.proxies[0], 'dialer-proxy': 'Tunnel' }] }), 'clash-inline'],
         ['Reality with missing ML-KEM', yaml.dump({ proxies: [REALITY_NODE] }), 'clash-inline'],
+        ['Reality without a public key', yaml.dump({ proxies: [{ ...REALITY_NODE, 'reality-opts': {} }] }), 'clash'],
+        ['no Reality key in XHTTP download settings', yaml.dump({ proxies: [{ ...PLAIN_CLASH.proxies[0],
+            'xhttp-opts': { 'download-settings': { 'reality-opts': {} } } }] }), 'clash'],
         ['Reality with explicit false', yaml.dump({ proxies: [{ ...REALITY_NODE, 'reality-opts': { 'public-key': 'key', [MLKEM]: false } }] }), 'clash'],
         ['Reality in XHTTP download settings', yaml.dump({ proxies: [{ ...PLAIN_CLASH.proxies[0],
             'xhttp-opts': { 'download-settings': { 'reality-opts': REALITY_NODE['reality-opts'] } } }] }), 'clash-inline'],
@@ -159,27 +172,146 @@ describe('HTTP subscription decoding and provider selection', () => {
         expect((await fetchSubscriptionWithFormat(URL)).format).toBe(expected);
     });
 
-    it('uses HTTP providers for a raw list and inlines encoded lists, groups, detours and missing Reality defaults', async () => {
+    it('uses HTTP providers for a raw list and inlines an encoded list', async () => {
         const plain = await buildClashFromRemote(yaml.dump(PLAIN_CLASH));
         expect(Object.values(plain['proxy-providers'])).toEqual([expect.objectContaining({ type: 'http', url: URL })]);
         const wrapped = await buildClashFromRemote(encodeBase64(yaml.dump(PLAIN_CLASH)));
         expect(wrapped.proxies).toEqual(PLAIN_CLASH.proxies);
         expect(wrapped['proxy-providers']).toBeUndefined();
-
-        const group = { name: 'Tunnel', type: 'select', proxies: ['HK01'] };
-        const chained = { ...REALITY_NODE, 'dialer-proxy': group.name };
-        const combined = await buildClashFromRemote(yaml.dump({ proxies: [...PLAIN_CLASH.proxies, chained], 'proxy-groups': [group] }));
-        expect(combined['proxy-groups']).toContainEqual(group);
-        expect(combined.proxies).toContainEqual({ ...chained, 'reality-opts': { ...chained['reality-opts'], [MLKEM]: true } });
-        expect(combined['proxy-providers']).toBeUndefined();
     });
 
-    it('inlines a remote node list with DNS settings and applies the settings', async () => {
-        const dns = { enable: true, nameserver: ['9.9.9.9'] };
-        const output = await buildClashFromRemote(yaml.dump({ ...PLAIN_CLASH, dns }));
+    it('uses an HTTP provider for a full airport config without importing its settings or groups', async () => {
+        const output = await buildClashFromRemote(yaml.dump(AIRPORT_CLASH));
+        expect(Object.values(output['proxy-providers'])).toEqual([expect.objectContaining({ type: 'http', url: URL })]);
+        expect(output).toMatchObject({ proxies: [], port: CLASH_CONFIG.port, mode: CLASH_CONFIG.mode, 'allow-lan': CLASH_CONFIG['allow-lan'] });
+        expect(output.dns).toEqual(CLASH_CONFIG.dns);
+        expect(output['proxy-groups'].map(group => group.name)).not.toContain('Airport');
+        expect(output['rule-providers']).not.toHaveProperty('airport');
+        for (const key of ['external-controller', 'external-ui', 'secret', 'tun', 'sniffer']) expect(output).not.toHaveProperty(key);
+    });
+
+    it('inlines missing Reality defaults without importing airport settings into the default template', async () => {
+        const output = await buildClashFromRemote(yaml.dump({ ...AIRPORT_CLASH, proxies: [REALITY_NODE] }));
+        expect(output.proxies).toEqual([{ ...REALITY_NODE, 'reality-opts': { ...REALITY_NODE['reality-opts'], [MLKEM]: true } }]);
+        expect(output).toMatchObject({ port: CLASH_CONFIG.port, 'socks-port': CLASH_CONFIG['socks-port'], mode: 'rule', 'allow-lan': false });
+        expect(output.dns).toEqual(CLASH_CONFIG.dns);
+        expect(output['proxy-groups'].map(group => group.name)).not.toContain('Airport');
+        for (const key of ['proxy-providers', 'mixed-port', 'external-controller', 'external-ui', 'secret']) expect(output).not.toHaveProperty(key);
+    });
+
+    it('retains only recursively referenced remote groups and keeps the user base config', async () => {
+        const entry = { name: 'Entry', type: 'select', proxies: ['HK01'] };
+        const tunnel = { name: 'Tunnel', type: 'select', proxies: [entry.name] };
+        const providerEntry = { name: 'Provider Entry', type: 'select', proxies: ['HK01'] };
+        const chained = { ...REALITY_NODE, 'dialer-proxy': tunnel.name };
+        const remoteProvider = { type: 'inline', payload: [{ ...REALITY_NODE, name: 'Payload', 'dialer-proxy': providerEntry.name }] };
+        const localGroup = { name: 'Local', type: 'select', proxies: ['DIRECT'] };
+        const baseProviders = { local: { type: 'file', path: './local.yaml' } };
+        const base = {
+            ...CLASH_CONFIG, port: 7001, mode: 'direct', 'allow-lan': false,
+            dns: { enable: true, nameserver: ['9.9.9.9'] },
+            'external-controller': '127.0.0.1:9090', secret: 'local-secret',
+            'proxy-providers': baseProviders, 'proxy-groups': [localGroup]
+        };
+        const output = await buildClashFromRemote(yaml.dump({
+            ...AIRPORT_CLASH, proxies: [...PLAIN_CLASH.proxies, chained], 'proxy-providers': { remote: remoteProvider },
+            'proxy-groups': [tunnel, entry, providerEntry, ...AIRPORT_CLASH['proxy-groups']]
+        }), base);
+        expect(output).toMatchObject({ port: 7001, mode: 'direct', 'allow-lan': false,
+            'external-controller': '127.0.0.1:9090', secret: 'local-secret' });
+        expect(output.dns).toEqual(base.dns);
+        expect(output['proxy-groups']).toEqual(expect.arrayContaining([tunnel, entry, providerEntry, localGroup]));
+        expect(output['proxy-groups'].map(group => group.name)).not.toContain('Airport');
+        expect(output.proxies).toContainEqual({ ...chained, 'reality-opts': { ...chained['reality-opts'], [MLKEM]: true } });
+        expect(output['proxy-providers']).toMatchObject({ ...baseProviders, remote: remoteProvider });
+        expect(output['proxy-providers'].remote.payload[0]['reality-opts'][MLKEM]).toBe(true);
+    });
+
+    it.each(['Local Tunnel', 'Local   Tunnel'])('keeps the base provider and group when the remote defines %s', async remoteName => {
+        const localGroup = { name: 'Local Tunnel', type: 'select', proxies: ['DIRECT'] };
+        const localProvider = { type: 'file', path: './local.yaml' };
+        const base = { ...CLASH_CONFIG, 'proxy-providers': { shared: localProvider }, 'proxy-groups': [localGroup] };
+        const remoteGroup = { name: remoteName, type: 'fallback', proxies: ['HK01'], url: 'https://health.example.com' };
+        const discardedEntry = { name: 'Discarded', type: 'select', proxies: ['HK01'] };
+        const remoteProvider = { type: 'inline', payload: [], 'dialer-proxy': discardedEntry.name };
+        const output = await buildClashFromRemote(yaml.dump({
+            proxies: [...PLAIN_CLASH.proxies, { ...REALITY_NODE, 'dialer-proxy': remoteName }],
+            'proxy-providers': { shared: remoteProvider }, 'proxy-groups': [remoteGroup, discardedEntry]
+        }), base);
+        expect(output['proxy-providers']).toEqual({ shared: localProvider });
+        expect(output['proxy-groups'].filter(group => group.name.startsWith('Local'))).toEqual([localGroup]);
+        expect(output['proxy-groups'].map(group => group.name)).not.toContain(discardedEntry.name);
+        expect(output.proxies.find(proxy => proxy.name === REALITY_NODE.name)['dialer-proxy']).toBe(localGroup.name);
+    });
+
+    it('does not write an empty remote provider mapping', async () => {
+        const output = await buildClashFromRemote(yaml.dump({ ...PLAIN_CLASH, 'proxy-providers': {} }));
         expect(output.proxies).toEqual(PLAIN_CLASH.proxies);
-        expect(output.dns).toMatchObject(dns);
-        expect(output['proxy-providers']).toBeUndefined();
+        expect(output).not.toHaveProperty('proxy-providers');
+    });
+
+    it('allows a later remote subscription to replace an earlier remote provider with the same name', async () => {
+        const firstUrl = 'https://sub.example.com/first.yaml';
+        const secondUrl = 'https://sub.example.com/second.yaml';
+        vi.stubGlobal('fetch', vi.fn(async target => {
+            if (target === firstUrl) {
+                return new Response(yaml.dump({ 'proxy-providers': { nodes: { type: 'inline', payload: [] } } }));
+            }
+            if (target === secondUrl) {
+                return new Response(yaml.dump({ 'proxy-providers': { nodes: { type: 'inline', payload: PLAIN_CLASH.proxies } } }));
+            }
+            throw new Error(`Unexpected fetch: ${target}`);
+        }));
+        const builder = new ClashConfigBuilder(`${firstUrl}\n${secondUrl}`, 'minimal', [], null, 'en-US', 'test');
+        const output = yaml.load(await builder.build());
+        expect(output['proxy-providers'].nodes.payload).toEqual(PLAIN_CLASH.proxies);
+    });
+
+    it('preserves an exact baseConfig group match when another base group collides after whitespace normalization', async () => {
+        const exactGroup = { name: 'Local Tunnel', type: 'select', proxies: ['DIRECT'] };
+        const wideGroup = { name: 'Local   Tunnel', type: 'select', proxies: ['REJECT'] };
+        const base = { ...CLASH_CONFIG, 'proxy-groups': [exactGroup, wideGroup] };
+        const output = await buildClashFromRemote(yaml.dump({
+            proxies: [...PLAIN_CLASH.proxies, { ...REALITY_NODE, 'dialer-proxy': exactGroup.name }],
+            'proxy-groups': [{ name: exactGroup.name, type: 'fallback', proxies: ['HK01'] }]
+        }), base);
+        expect(output.proxies.find(proxy => proxy.name === REALITY_NODE.name)['dialer-proxy']).toBe(exactGroup.name);
+        expect(output['proxy-groups']).toEqual(expect.arrayContaining([exactGroup, wideGroup]));
+    });
+
+    it.each([
+        { 'dialer-proxy': 'Tunnel' },
+        { override: { 'dialer-proxy': 'Tunnel' } }
+    ])('keeps groups reached by remote provider settings %j', async dialer => {
+        const tunnel = { name: 'Tunnel', type: 'select', proxies: ['Entry'] };
+        const entry = { name: 'Entry', type: 'select', proxies: ['HK01'] };
+        const provider = { type: 'http', url: 'https://sub.example.com/nodes', ...dialer };
+        const output = await buildClashFromRemote(yaml.dump({
+            ...PLAIN_CLASH, 'proxy-providers': { nodes: provider }, 'proxy-groups': [tunnel, entry, ...AIRPORT_CLASH['proxy-groups']]
+        }));
+        expect(output['proxy-providers'].nodes).toEqual(provider);
+        expect(output['proxy-groups']).toEqual(expect.arrayContaining([tunnel, entry]));
+        expect(output['proxy-groups'].map(group => group.name)).not.toContain('Airport');
+    });
+
+    it('removes dangling DNS rule-set matchers while retaining generated sets and domain matchers', async () => {
+        const nameservers = ['9.9.9.9'];
+        const config = yaml.dump({
+            ...AIRPORT_CLASH,
+            dns: { 'nameserver-policy': {
+                'rule-set:airport': nameservers,
+                'rule-set:missing,github,openai': nameservers,
+                '+.example.test,rule-set:missing': nameservers,
+                '+.github.test,rule-set:github': nameservers
+            } }
+        });
+        const params = new URLSearchParams({ config, selectedRules: '[]', customRules: JSON.stringify([{ name: 'Work', site: ['github', 'openai'] }]) });
+        const response = await createApp().request(`/clash?${params}`);
+        expect(response.status).toBe(200);
+        const output = yaml.load(await response.text());
+        expect(Object.keys(output['rule-providers'])).toEqual(['github', 'openai']);
+        expect(output.dns['nameserver-policy']).toEqual({ ...CLASH_CONFIG.dns['nameserver-policy'],
+            'rule-set:github,openai': nameservers, '+.example.test': nameservers, '+.github.test,rule-set:github': nameservers });
     });
 
     it('parses provider-only YAML directly, from Base64URL, and from a remote response', async () => {
@@ -374,6 +506,17 @@ Group = select, VM, HY, url=https://example.com/path // comment`;
         expect(convertSurgeProxyToObject(`${vmess}, vmess-aead=false`)).toMatchObject({ security: 'chacha20-ietf-poly1305', alter_id: 1 });
         expect(convertSurgeProxyToObject(`${vmess}, vmess-aead=true`).alter_id).toBe(0);
         expect(convertSurgeProxyToObject(vmess).alter_id).toBe(0);
+    });
+
+    it.each([
+        ['alterId=0, vmess-aead=false', 0], ['alter-id=12, vmess-aead=true', 12], ['alter_id=34', 34],
+        ['alterId=-1, vmess-aead=false', 1], ['alterId=1.5, vmess-aead=false', 1], ['alter-id=, vmess-aead=false', 1],
+        ['alter_id=invalid, vmess-aead=true', 0], ['alterId=9007199254740993, vmess-aead=false', 1],
+        ['alterId=, alter-id=12', 12], ['alterId=-1, alter-id=1.5, alter_id=23', 23],
+        ['alterId=0, alter-id=12, alter_id=23', 0], ['alterId=, alter-id=-1, alter_id=invalid, vmess-aead=false', 1]
+    ])('resolves VMess alter_id from %s', (options, expected) => {
+        const line = `VM = vmess, ${SERVER}, 443, username=${UUID}, ${options}`;
+        expect(convertSurgeProxyToObject(line).alter_id).toBe(expected);
     });
 
     it('reads TLS pins, VLESS Reality and gRPC, AnyTLS, TUIC v5 and Hy2 obfuscation', () => {

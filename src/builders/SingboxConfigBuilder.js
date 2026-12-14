@@ -121,7 +121,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.enableClashUI = enableClashUI;
         this.externalController = externalController;
         this.externalUiDownloadUrl = externalUiDownloadUrl;
-        this.singboxVersion = singboxVersion;  // '1.11', '1.12' or '1.14'
+        this.singboxVersion = singboxVersion;
         this.droppedOutboundTags = new Set();
         this.dnsDetourSources = new WeakMap();
 
@@ -246,9 +246,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // AnyTLS arrived in sing-box 1.12; 1.11 rejects the unknown outbound
         // type and with it the whole config.
         if (proxy.type === 'anytls' && this.singboxVersion === '1.11') return null;
-        if (proxy.type === 'hysteria') return null;
+        if (proxy.type === 'hysteria' && sourceType !== 'singboxConfig') return null;
         // certificate_public_key_sha256 was introduced in sing-box 1.13; 1.11 and 1.12 reject the unknown field.
-        if (sourceType === 'singboxConfig' && this.singboxVersion !== '1.14' &&
+        if (sourceType === 'singboxConfig' && ['1.11', '1.12'].includes(this.singboxVersion) &&
             proxy.tls?.certificate_public_key_sha256 !== undefined) return null;
 
         // Create a shallow copy to avoid mutating the original

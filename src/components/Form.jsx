@@ -4,6 +4,7 @@ import { PREDEFINED_RULE_SETS, UNIFIED_RULES } from '../config/index.js';
 import { CustomRules } from './CustomRules.jsx';
 import { TextareaWithActions } from './TextareaWithActions.jsx';
 import { ValidatedTextarea } from './ValidatedTextarea.jsx';
+import { assetUrl } from './assetUrl.js';
 
 const LINK_FIELDS = [
   { key: 'xray', labelKey: 'xrayLink' },
@@ -432,7 +433,7 @@ class="px-6 py-3.5 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 bo
   </div>
 
   <script dangerouslySetInnerHTML={{ __html: scriptContent }} />
-  <script src="/assets/form.min.js"></script>
+  <script src={assetUrl('form.min.js')}></script>
     </div>
   );
 };

@@ -193,7 +193,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
                 if (proxy.tls?.insecure) {
                     surgeProxy += ', skip-cert-verify=true';
                 }
-                if (proxy.tls?.cert_fingerprint) {
+                if (/^[0-9a-f]{64}$/i.test(proxy.tls?.cert_fingerprint)) {
                     surgeProxy += `, server-cert-fingerprint-sha256=${proxy.tls.cert_fingerprint}`;
                 }
                 const down = parseBandwidthMbps(proxy.down ?? proxy.down_mbps);
@@ -208,6 +208,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
                 break;
             }
             case 'tuic':
+                if (![proxy.uuid, proxy.password].every(value => typeof value === 'string' && value.trim())) return null;
                 surgeProxy = `${proxy.tag} = tuic-v5, ${proxy.server}, ${proxy.server_port}, password=${proxy.password}, uuid=${proxy.uuid}`;
                 if (proxy.tls?.server_name) {
                     surgeProxy += `, sni=${proxy.tls.server_name}`;

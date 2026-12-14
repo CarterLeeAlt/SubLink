@@ -4,7 +4,7 @@ import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry, buildCountryNameFilter, normalizeHysteria2PortRanges } from '../utils.js';
 import { addProxyWithDedup, durationSeconds } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
-import { emitClashRules, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
+import { emitClashRules, hasUsableClashProvider, isValidClashProxy, pruneClashNameserverPolicy, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
 import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { hasSurgeDynamicMembers } from '../parsers/subscription/subscriptionContentParser.js';
 import { InvalidConfigError } from '../services/errors.js';
@@ -128,7 +128,7 @@ function toClashXhttpOpts({ type, extra, ...options }) {
 export class ClashConfigBuilder extends BaseConfigBuilder {
     proxyDetourField = 'dialer-proxy';
 
-    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, includeAutoSelect = false) {
+    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI, externalController, externalUiDownloadUrl, includeAutoSelect = false) {
         if (!baseConfig) {
             baseConfig = CLASH_CONFIG;
         }
@@ -776,8 +776,20 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
     }
 
     formatConfig() {
-        if (!this.getProxies().some(proxy => proxy.server && !['direct', 'reject', 'dns'].includes(proxy.type)) && this.getAllProviderNames().length === 0) {
+        if (this.providerUrls.length > 0) {
+            this.config['proxy-providers'] = {
+                ...this.config['proxy-providers'],
+                ...this.generateProxyProviders()
+            };
+        }
+        const providers = Object.entries(this.config['proxy-providers'] ?? {});
+        if (!this.getProxies().some(isValidClashProxy) && !providers.some(([, provider]) => hasUsableClashProvider(provider))) {
             throw new InvalidConfigError('No valid proxy source: refusing a direct-only subscription');
+        }
+        for (const [name, provider] of providers) {
+            if (provider?.type === 'inline' && !hasUsableClashProvider(provider)) {
+                throw new InvalidConfigError(`Inline proxy provider "${name}" has no valid nodes`);
+            }
         }
         this.config['x-sublink-contract'] = mihomoContract.contract;
         this.config['x-mihomo-version'] = mihomoContract.version;
@@ -789,15 +801,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             ...site_rule_providers,
             ...ip_rule_providers
         };
+        pruneClashNameserverPolicy(this.config.dns, this.config['rule-providers']);
         const ruleResults = emitClashRules(rules, this.t);
-
-        // Add proxy-providers if we have any
-        if (this.providerUrls.length > 0) {
-            this.config['proxy-providers'] = {
-                ...this.config['proxy-providers'],
-                ...this.generateProxyProviders()
-            };
-        }
 
         sanitizeClashProxyGroups(this.config);
         this.validateProxyGroups();
@@ -807,8 +812,12 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             `MATCH,${this.t('outboundNames.Fall Back')}`
         ];
 
-        // Enable Clash UI (external controller/dashboard) when requested or when custom UI params are provided
-        if (this.enableClashUI || this.externalController || this.externalUiDownloadUrl) {
+        if (this.enableClashUI === false) {
+            // Explicit opt-out also takes precedence over settings supplied by the user config.
+            for (const key of Object.keys(this.config)) {
+                if (/^external-(?:controller|ui)(?:-|$)/.test(key) || key === 'secret') delete this.config[key];
+            }
+        } else if (this.enableClashUI || this.externalController || this.externalUiDownloadUrl) {
             const defaultController = '0.0.0.0:9090';
             const defaultUiPath = './ui';
             const defaultUiName = 'zashboard';

@@ -302,11 +302,27 @@ describe('Short link APIs', () => {
         expect(put).toHaveBeenCalledTimes(1);
     });
 
-    it.each(['/bad', 'bad code', 'bad\n', '', null, 'a'.repeat(65)])('rejects the invalid custom code %s', async (shortCode) => {
+    it.each(['/bad', 'bad code', 'bad\n', 'a'.repeat(65), 42, {}, false])('rejects the invalid custom code %j', async (shortCode) => {
         const app = createTestApp();
         const response = await postJson(app, '/shorten-v2', { url: `${origin}/clash${query}`, shortCode });
         expect(response.status).toBe(400);
         if (shortCode === '/bad') expect((await app.request(`${origin}/c/%2Fbad`)).status).toBe(404);
+    });
+
+    it('generates resolvable codes for GET empty shortCode and POST null or empty shortCode', async () => {
+        const app = createTestApp();
+        const url = `${origin}/clash${query}`;
+        const responses = [
+            await app.request(`${origin}/shorten-v2?${new URLSearchParams({ url, shortCode: '' })}`),
+            await postJson(app, '/shorten-v2', { url, shortCode: null }),
+            await postJson(app, '/shorten-v2', { url, shortCode: '' })
+        ];
+        for (const response of responses) {
+            expect(response.status).toBe(200);
+            const code = await response.text();
+            expect(code).toMatch(/^[A-Za-z0-9_-]+$/);
+            expect(await (await resolveUrl(app, `${origin}/c/${code}`)).json()).toEqual({ originalUrl: url });
+        }
     });
 
     it.each(['', '?lang=en', '?config=', '?config=+++'])('rejects missing or empty config for GET and POST (%s)', async (suffix) => {
@@ -454,6 +470,42 @@ describe('Short link form', () => {
         expect(singboxRes.status).toBe(200);
         const singboxConfig = await singboxRes.json();
         expect(singboxConfig.experimental?.clash_api).toBeUndefined();
+    });
+
+    it('keeps pasted Clash UI settings on omission and removes them on explicit disable', async () => {
+        const app = createTestApp();
+        const uiSettings = {
+            'external-controller': '127.0.0.1:9090', 'external-controller-unix': './control.sock', 'external-ui': './dashboard',
+            'external-ui-name': 'example', 'external-ui-url': 'https://dashboard.example/ui.zip', secret: 'local-secret'
+        };
+        const config = yaml.dump({ ...uiSettings, proxies: [{
+            name: 'Node', type: 'ss', server: 'example.com', port: 443, cipher: 'aes-128-gcm', password: 'test'
+        }] });
+        const params = new URLSearchParams({ config });
+        const implicit = await app.request(`${origin}/clash?${params}`);
+        expect(implicit.status).toBe(200);
+        expect(yaml.load(await implicit.text())).toMatchObject(uiSettings);
+
+        params.set('enable_clash_ui', 'false');
+        const disabled = await app.request(`${origin}/clash?${params}`);
+        expect(disabled.status).toBe(200);
+        const output = yaml.load(await disabled.text());
+        for (const key of Object.keys(uiSettings)) expect(output).not.toHaveProperty(key);
+    });
+
+    it('does not pass through remote Clash UI settings when API is explicitly disabled', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(yaml.dump({
+            proxies: [{ name: 'Node', type: 'ss', server: 'example.com', port: 443,
+                cipher: 'aes-128-gcm', password: 'test', 'dialer-proxy': 'DIRECT' }],
+            'external-controller': '0.0.0.0:9090', secret: 'remote-secret'
+        }))));
+        const params = new URLSearchParams({ config: upstream, enable_clash_ui: 'false' });
+        const response = await createTestApp().request(`${origin}/clash?${params}`);
+        expect(response.status).toBe(200);
+        const output = yaml.load(await response.text());
+        expect(output.proxies).toHaveLength(1);
+        expect(output).not.toHaveProperty('external-controller');
+        expect(output).not.toHaveProperty('secret');
     });
 
     it('only sends the controller settings when Clash API is enabled', async () => {
