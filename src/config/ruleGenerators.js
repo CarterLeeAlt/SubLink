@@ -3,7 +3,7 @@
  * Functions for generating rules and rule sets
  */
 
-import { UNIFIED_RULES, PREDEFINED_RULE_SETS, SYSTEM_DIRECT_DOMAINS } from './rules.js';
+import { UNIFIED_RULES, PREDEFINED_RULE_SETS, SYSTEM_DIRECT_DOMAINS, SYSTEM_REJECT_DOMAINS } from './rules.js';
 import { SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL, CLASH_SITE_RULE_SET_BASE_URL, CLASH_IP_RULE_SET_BASE_URL } from './ruleUrls.js';
 
 const SYSTEM_DIRECT_RULE = {
@@ -11,6 +11,13 @@ const SYSTEM_DIRECT_RULE = {
 	ip_rules: [],
 	...SYSTEM_DIRECT_DOMAINS,
 	outbound: 'DIRECT'
+};
+
+const SYSTEM_REJECT_RULE = {
+	site_rules: [],
+	ip_rules: [],
+	...SYSTEM_REJECT_DOMAINS,
+	outbound: 'REJECT'
 };
 
 function toStringArray(value) {
@@ -71,6 +78,7 @@ export function generateRules(selectedRules, customRules = []) {
 	});
 
 	rules.unshift(SYSTEM_DIRECT_RULE);
+	rules.unshift(SYSTEM_REJECT_RULE);
 
 	[...customRules].reverse().forEach((rule) => {
 		rules.unshift({

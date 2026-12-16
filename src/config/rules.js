@@ -17,6 +17,13 @@ export const SYSTEM_DIRECT_DOMAINS = {
 	domain_suffix: [...CONNECTIVITY_CHECK_DOMAINS.domain_suffix]
 };
 
+// Reject vendor update checks for every generated config so clients do not
+// depend on local hosts files or routing rules to block them.
+export const SYSTEM_REJECT_DOMAINS = {
+	domain: ['version.dessci.com'],
+	domain_suffix: []
+};
+
 export const UNIFIED_RULES = [
 	{
 		name: 'AI Services',

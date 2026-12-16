@@ -5,6 +5,7 @@ import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
 import { SurgeConfigBuilder } from '../src/builders/SurgeConfigBuilder.js';
 import {
     CLASH_CONFIG, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, SYSTEM_DIRECT_DOMAINS,
+    SYSTEM_REJECT_DOMAINS,
     SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL,
     generateRules, generateSubconverterConfig
 } from '../src/config/index.js';
@@ -40,12 +41,14 @@ describe('system direct rules', () => {
 
     it('keeps the domain list, custom order and normalized exact matches at the rule source', () => {
         expect(SYSTEM_DIRECT_DOMAINS).toEqual({ domain: exactDomains, domain_suffix: suffixDomains });
+        expect(SYSTEM_REJECT_DOMAINS).toEqual({ domain: ['version.dessci.com'], domain_suffix: [] });
         const rules = generateRules(selectedRules, customRules);
         expect(rules.map(rule => rule.outbound)).toEqual([
-            'ProbeOverride', 'ClockOverride', 'MicrosoftOverride', 'DIRECT', ...selectedRules
+            'ProbeOverride', 'ClockOverride', 'MicrosoftOverride', 'REJECT', 'DIRECT', ...selectedRules
         ]);
         expect(rules[1].domain).toEqual(['time.windows.com']);
-        expect(rules[3]).toEqual({ site_rules: [], ip_rules: [], outbound: 'DIRECT', ...SYSTEM_DIRECT_DOMAINS });
+        expect(rules[3]).toEqual({ site_rules: [], ip_rules: [], outbound: 'REJECT', ...SYSTEM_REJECT_DOMAINS });
+        expect(rules[4]).toEqual({ site_rules: [], ip_rules: [], outbound: 'DIRECT', ...SYSTEM_DIRECT_DOMAINS });
         expect(generateRules(selectedRules, customRules)).toEqual(rules);
     });
 
@@ -57,6 +60,7 @@ describe('system direct rules', () => {
             'DOMAIN,time.windows.com,ClockOverride',
             'DOMAIN-SUFFIX,clock.example,ClockOverride',
             'RULE-SET,microsoft,MicrosoftOverride',
+            'DOMAIN,version.dessci.com,REJECT',
             ...domainLines.map(line => `${line},DIRECT`),
             `RULE-SET,private,${privateGroup}`
         ];
@@ -95,6 +99,7 @@ describe('system direct rules', () => {
             { domain: ['time.windows.com'], outbound: 'ClockOverride', protocol: ['tls'] },
             { domain_suffix: ['clock.example'], outbound: 'ClockOverride', protocol: ['tls'] },
             { rule_set: ['microsoft'], outbound: 'MicrosoftOverride' },
+            { domain: ['version.dessci.com'], action: 'reject' },
             { domain: exactDomains, outbound: 'DIRECT' },
             { domain_suffix: suffixDomains, outbound: 'DIRECT' },
             { rule_set: ['private'], outbound: privateGroup },
@@ -128,6 +133,7 @@ describe('system direct rules', () => {
             'DOMAIN,time.windows.com,ClockOverride',
             'DOMAIN-SUFFIX,clock.example,ClockOverride',
             `RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}microsoft.conf,MicrosoftOverride`,
+            'DOMAIN,version.dessci.com,REJECT',
             ...domainLines.map(line => `${line},DIRECT`),
             `RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}private.conf,${privateGroup}`
         ];
@@ -157,6 +163,7 @@ describe('system direct rules', () => {
             'ruleset=ClockOverride,[]DOMAIN-SUFFIX,clock.example',
             'ruleset=MicrosoftOverride,[]GEOSITE,microsoft',
             'ruleset=REJECT,[]DOMAIN,deny.example',
+            'ruleset=REJECT,[]DOMAIN,version.dessci.com',
             ...domainLines.map(line => `ruleset=DIRECT,[]${line}`),
             `ruleset=${privateGroup},[]GEOSITE,private`
         ];
