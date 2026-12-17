@@ -207,11 +207,18 @@ describe('rule selection and translations', () => {
         const aiOnlyResponse = await app.request(`/${route}?${new URLSearchParams({ config: node, selectedRules: '["AI Services"]', lang: 'en-US' })}`);
         expect(aiOnlyResponse.status).toBe(200);
         const aiOnlyText = await aiOnlyResponse.text();
-        expect(aiOnlyText).toContain(ai);
         expect(aiOnlyText).not.toContain(openai);
         expect(aiOnlyText).not.toContain(anthropic);
 
         if (route === 'singbox') {
+            const { route: aiOnlyRouting } = JSON.parse(aiOnlyText);
+            const aiOnlyTags = aiOnlyRouting.rule_set.map(item => item.tag);
+            expect(aiOnlyTags).toContain('category-ai-!cn');
+            expect(aiOnlyTags).not.toContain('openai');
+            expect(aiOnlyTags).not.toContain('anthropic');
+            expect(aiOnlyRouting.rules).toContainEqual({ rule_set: ['category-ai-!cn'], outbound: ai });
+            expect(aiOnlyRouting.rules.some(rule => Array.isArray(rule.rule_set) && (rule.rule_set.includes('openai') || rule.rule_set.includes('anthropic')))).toBe(false);
+
             const { route: routing } = JSON.parse(text);
             const ruleSetTags = routing.rule_set.map(item => item.tag);
             expect(ruleSetTags).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'openai', 'anthropic', 'category-ai-!cn', 'tiktok', 'linkedin']));
@@ -256,6 +263,13 @@ describe('rule selection and translations', () => {
         }
 
         if (route === 'clash') {
+            const aiOnlyParsed = yaml.load(aiOnlyText);
+            expect(aiOnlyParsed['rule-providers']).toHaveProperty('category-ai-!cn');
+            expect(aiOnlyParsed['rule-providers']).not.toHaveProperty('openai');
+            expect(aiOnlyParsed['rule-providers']).not.toHaveProperty('anthropic');
+            expect(aiOnlyParsed.rules).toContain(`RULE-SET,category-ai-!cn,${ai}`);
+            expect(aiOnlyParsed.rules.some(rule => rule.startsWith('RULE-SET,openai,') || rule.startsWith('RULE-SET,anthropic,'))).toBe(false);
+
             const parsed = yaml.load(text);
             expect(Object.keys(parsed['rule-providers'])).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'openai', 'anthropic', 'category-ai-!cn', 'tiktok', 'linkedin']));
             for (const removed of ['facebook', 'instagram', 'twitter']) {
@@ -296,12 +310,17 @@ describe('rule selection and translations', () => {
         }
 
         const lines = text.split(/\r?\n/);
-        const findRuleIndex = route === 'surge'
-            ? (site, group) => lines.findIndex(line => line.startsWith('RULE-SET,') && line.endsWith(`/geosite/${site}.conf,${group}`))
-            : (site, group) => lines.indexOf(`ruleset=${group},[]GEOSITE,${site}`);
+        const aiOnlyLines = aiOnlyText.split(/\r?\n/);
+        const findRuleIndexIn = (sourceLines, site, group) => route === 'surge'
+            ? sourceLines.findIndex(line => line.startsWith('RULE-SET,') && line.endsWith(`/geosite/${site}.conf,${group}`))
+            : sourceLines.indexOf(`ruleset=${group},[]GEOSITE,${site}`);
+        const findRuleIndex = (site, group) => findRuleIndexIn(lines, site, group);
         const findSuffixIndex = route === 'surge'
             ? (domain, group) => lines.indexOf(`DOMAIN-SUFFIX,${domain},${group}`)
             : (domain, group) => lines.indexOf(`ruleset=${group},[]DOMAIN-SUFFIX,${domain}`);
+
+        expect(findRuleIndexIn(aiOnlyLines, 'category-ai-!cn', ai)).toBeGreaterThan(-1);
+        expect(aiOnlyLines.some(line => /\/geosite\/(?:openai|anthropic)\.conf,|GEOSITE,(?:openai|anthropic)$/.test(line))).toBe(false);
 
         for (const removed of ['facebook', 'instagram', 'twitter']) {
             expect(findRuleIndex(removed, social)).toBe(-1);
