@@ -63,20 +63,20 @@ describe('sing-box rule-set download detour', () => {
         // sing-box >=1.12 rejects a detour to an empty direct outbound
         const result = await buildWithVersion('1.14');
         const direct = result.outbounds.find(o => o.tag === 'DIRECT');
-        expect(direct.domain_resolver).toBe('dns_resolver');
+        expect(direct.domain_resolver).toBe('dns_direct');
     });
 
-    it('leaves the DIRECT outbound untouched on legacy tiers', async () => {
-        for (const version of ['1.11', '1.12']) {
-            const result = await buildWithVersion(version);
-            const direct = result.outbounds.find(o => o.tag === 'DIRECT');
-            expect(direct).toEqual({ type: 'direct', tag: 'DIRECT' });
-        }
+    it('only sets a direct resolver on tiers that support it', async () => {
+        const legacy = await buildWithVersion('1.11');
+        const typed = await buildWithVersion('1.12');
+        expect(legacy.outbounds.find(o => o.tag === 'DIRECT')).toEqual({ type: 'direct', tag: 'DIRECT' });
+        expect(typed.outbounds.find(o => o.tag === 'DIRECT').domain_resolver).toBe('dns_direct');
     });
 
     it('falls back to the first direct dns server tag when no default resolver exists', async () => {
         const baseConfig = JSON.parse(JSON.stringify(SING_BOX_CONFIG));
         delete baseConfig.route.default_domain_resolver;
+        delete baseConfig.outbounds.find(outbound => outbound.tag === 'DIRECT').domain_resolver;
         const result = await buildWithVersion('1.14', baseConfig);
         const direct = result.outbounds.find(o => o.tag === 'DIRECT');
         expect(direct.domain_resolver).toBe('dns_resolver');
@@ -91,7 +91,7 @@ describe('sing-box rule-set download detour', () => {
         expect(result.http_clients).toEqual([{ tag: 'my-client', detour: 'DIRECT' }]);
         expect(result.route.default_http_client).toBe('my-client');
         const direct = result.outbounds.find(o => o.tag === 'DIRECT');
-        expect(direct.domain_resolver).toBe('dns_resolver');
+        expect(direct.domain_resolver).toBe('dns_direct');
     });
 });
 
@@ -115,7 +115,7 @@ describe('sing-box version tier resolution', () => {
         expect(res.status).toBe(200);
         const json = await res.json();
         expect(json.route.default_http_client).toBe('rule-set-download');
-        expect(json.outbounds.find(o => o.tag === 'DIRECT').domain_resolver).toBe('dns_resolver');
+        expect(json.outbounds.find(o => o.tag === 'DIRECT').domain_resolver).toBe('dns_direct');
     });
 
     it('returns the 1.14 shape for a sing-box 1.14 user-agent', async () => {

@@ -27,6 +27,45 @@ export function isEmptyDirectOutbound(outbound) {
     return outbound?.type === 'direct' && Object.keys(outbound).every(key => key === 'type' || key === 'tag');
 }
 
+export function getLegacySingboxOutboundActions(outbounds) {
+    const actions = new Map([['REJECT', 'reject']]);
+    for (const outbound of outbounds) {
+        if (!outbound?.tag) continue;
+        if (outbound.type === 'block') actions.set(outbound.tag, 'reject');
+        if (outbound.type === 'dns') actions.set(outbound.tag, 'hijack-dns');
+    }
+    return actions;
+}
+
+export function migrateLegacySingboxRoutes(route, actions) {
+    if (Array.isArray(route?.rules)) {
+        for (const rule of route.rules) {
+            const action = actions.get(rule?.outbound);
+            if (!action) continue;
+            delete rule.outbound;
+            rule.action = action;
+        }
+    }
+    const finalAction = actions.get(route?.final);
+    if (finalAction === 'reject') route.__finalReject = true;
+    if (finalAction) delete route.final;
+}
+
+export function visitSingboxRules(rules, visit) {
+    if (!Array.isArray(rules)) return;
+    for (const rule of rules) {
+        if (!rule) continue;
+        visit(rule);
+        if (rule.type === 'logical') visitSingboxRules(rule.rules, visit);
+    }
+}
+
+export function rewriteSingboxDnsOutbound(rule, resolveName) {
+    const resolve = tag => tag === 'any' ? tag : resolveName(tag);
+    if (typeof rule.outbound === 'string') rule.outbound = resolve(rule.outbound);
+    if (Array.isArray(rule.outbound)) rule.outbound = rule.outbound.map(resolve);
+}
+
 // sing-box spells SS plugins the SIP003 way ("obfs-local", "obfs=http;..."),
 // while the IR and every builder expect Clash's name and plugin-opts map.
 function normalizeSingboxOutbound(outbound) {
@@ -59,6 +98,8 @@ export function parseSingboxJson(content) {
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
                 const directOutbounds = configOverrides.outbounds.filter(outbound => outbound?.type === 'direct' && !isEmptyDirectOutbound(outbound));
+                const legacyActions = getLegacySingboxOutboundActions(configOverrides.outbounds);
+                migrateLegacySingboxRoutes(configOverrides.route, legacyActions);
                 delete configOverrides.outbounds;
                 delete configOverrides.__directOutbounds;
                 if (directOutbounds.length > 0) configOverrides.__directOutbounds = directOutbounds;
@@ -85,8 +126,14 @@ export function parseSingboxJson(content) {
                     }
                     const route = configOverrides.route;
                     rewrite(route, 'final');
+                    rewrite(route?.default_http_client, 'detour');
                     if (Array.isArray(route?.rules)) route.rules.forEach(rule => rewrite(rule, 'outbound'));
-                    if (Array.isArray(route?.rule_set)) route.rule_set.forEach(ruleSet => rewrite(ruleSet, 'download_detour'));
+                    if (Array.isArray(route?.rule_set)) route.rule_set.forEach(ruleSet => {
+                        rewrite(ruleSet, 'download_detour');
+                        rewrite(ruleSet?.http_client, 'detour');
+                    });
+                    visitSingboxRules(configOverrides.dns?.rules, rule =>
+                        rewriteSingboxDnsOutbound(rule, tag => aliasDirectTags.has(tag) ? 'DIRECT' : tag));
                     const dnsServers = configOverrides.dns?.servers;
                     if (Array.isArray(dnsServers)) dnsServers.forEach(server => rewrite(server, 'detour'));
                     if (Array.isArray(configOverrides.http_clients)) {
@@ -95,11 +142,12 @@ export function parseSingboxJson(content) {
                     rewrite(configOverrides.experimental?.clash_api, 'external_ui_download_detour');
                     proxies.forEach(proxy => rewrite(proxy, 'detour'));
                     directOutbounds.forEach(outbound => rewrite(outbound, 'detour'));
+                    if (Array.isArray(configOverrides.endpoints)) configOverrides.endpoints.forEach(endpoint => rewrite(endpoint, 'detour'));
                 }
 
                 const retained = new Set([...proxyOutbounds, ...groupOutbounds]);
                 const droppedNames = parsed.outbounds.filter(outbound => outbound?.tag && !retained.has(outbound) &&
-                    outbound.type !== 'direct').map(outbound => outbound.tag);
+                    outbound.type !== 'direct' && !legacyActions.has(outbound.tag)).map(outbound => outbound.tag);
                 return {
                     type: 'singboxConfig',
                     proxies,

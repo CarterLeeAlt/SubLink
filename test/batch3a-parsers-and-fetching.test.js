@@ -309,7 +309,7 @@ describe('HTTP subscription decoding and provider selection', () => {
         const response = await createApp().request(`/clash?${params}`);
         expect(response.status).toBe(200);
         const output = yaml.load(await response.text());
-        expect(Object.keys(output['rule-providers'])).toEqual(['github', 'openai']);
+        expect(Object.keys(output['rule-providers'])).toEqual(['private', 'github', 'openai', 'private-ip']);
         expect(output.dns['nameserver-policy']).toEqual({ ...CLASH_CONFIG.dns['nameserver-policy'],
             'rule-set:github,openai': nameservers, '+.example.test': nameservers, '+.github.test,rule-set:github': nameservers });
     });

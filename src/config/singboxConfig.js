@@ -6,22 +6,29 @@
 import { CONNECTIVITY_CHECK_DOMAINS } from './rules.js';
 
 const DIRECT_DNS_RULES = [
-	{ rule_set: ['geolocation-cn', 'cn', 'private'], query_type: ['A', 'AAAA', 'CNAME'], server: 'dns_direct' },
+	{ clash_mode: 'direct', server: 'dns_direct' },
+	{ rule_set: ['private'], server: 'dns_local' },
+	{ rule_set: ['geolocation-cn', 'cn'], server: 'dns_direct' },
 	// Only connectivity checks need real IPs; NTP stays on Fake-IP so TUN
 	// restores the queried hostname instead of a CNAME target.
-	{ domain: [...CONNECTIVITY_CHECK_DOMAINS.domain], query_type: ['A', 'AAAA', 'CNAME'], server: 'dns_direct' },
-	{ domain_suffix: [...CONNECTIVITY_CHECK_DOMAINS.domain_suffix], query_type: ['A', 'AAAA', 'CNAME'], server: 'dns_direct' }
+	{ domain: [...CONNECTIVITY_CHECK_DOMAINS.domain], server: 'dns_direct' },
+	{ domain_suffix: [...CONNECTIVITY_CHECK_DOMAINS.domain_suffix], server: 'dns_direct' }
 ];
+
+const FAKE_IP_SCOPE = { rule_set: 'geolocation-!cn' };
+const FAKE_IP_RULE = { ...FAKE_IP_SCOPE, query_type: ['A'], server: 'dns_fakeip' };
+const NOERROR = { action: 'predefined', rcode: 'NOERROR' };
+const LEGACY_NOERROR = { server: 'dns_noerror', disable_cache: true };
 
 export const SING_BOX_CONFIG = {
 	dns: {
+		strategy: 'ipv4_only',
 		servers: [
 			{
-				type: "tcp",
+				type: "tls",
 				tag: "dns_proxy",
 				server: "1.1.1.1",
-				detour: "🚀 节点选择",
-				domain_resolver: "dns_resolver"
+				detour: "🚀 节点选择"
 			},
 			{
 				type: "https",
@@ -29,6 +36,7 @@ export const SING_BOX_CONFIG = {
 				server: "dns.alidns.com",
 				domain_resolver: "dns_resolver"
 			},
+			{ type: 'local', tag: 'dns_local' },
 			{
 				type: "udp",
 				tag: "dns_resolver",
@@ -37,47 +45,16 @@ export const SING_BOX_CONFIG = {
 			{
 				type: "fakeip",
 				tag: "dns_fakeip",
-				inet4_range: "198.18.0.0/15",
-				inet6_range: "fc00::/18"
+				inet4_range: "198.18.0.0/15"
 			}
 		],
 		rules: [
-			// Direct mode must not depend on a proxy node for DNS resolution.
-			{
-				clash_mode: "direct",
-				query_type: [
-					"A",
-					"AAAA",
-					"CNAME"
-				],
-				server: "dns_direct"
-			},
+			{ query_type: ['AAAA'], ...NOERROR },
 			...DIRECT_DNS_RULES,
-			// Unclassified domains need real IPs so private/custom CIDR routing can match.
-			{
-				rule_set: "geolocation-!cn",
-				query_type: [
-					"A",
-					"AAAA"
-				],
-				server: "dns_fakeip"
-			},
-			{
-				query_type: ["A", "AAAA", "CNAME"],
-				server: "dns_proxy"
-			},
-			{
-				query_type: [
-					"A",
-					"AAAA",
-					"CNAME"
-				],
-				invert: true,
-				action: "predefined",
-				rcode: "REFUSED"
-			}
+			{ ...FAKE_IP_SCOPE, query_type: ['HTTPS', 'SVCB'], ...NOERROR },
+			FAKE_IP_RULE
 		],
-		final: "dns_direct",
+		final: "dns_proxy",
 		// Keep dns_resolver bootstrap/NTP lookups isolated from dns_fakeip in sing-box 1.12.
 		independent_cache: true
 	},
@@ -92,7 +69,7 @@ export const SING_BOX_CONFIG = {
 		{ type: 'tun', tag: 'tun-in', address: '172.19.0.1/30', auto_route: true, strict_route: true }
 	],
 	outbounds: [
-		{ type: "direct", tag: 'DIRECT' }
+		{ type: 'direct', tag: 'DIRECT', domain_resolver: 'dns_direct' }
 	],
 	route: {
 		default_domain_resolver: "dns_resolver",
@@ -109,6 +86,7 @@ export const SING_BOX_CONFIG = {
 
 export const SING_BOX_CONFIG_V1_11 = {
 	dns: {
+		strategy: 'ipv4_only',
 		servers: [
 			{
 				tag: "dns_proxy",
@@ -121,6 +99,8 @@ export const SING_BOX_CONFIG_V1_11 = {
 				detour: "DIRECT",
 				address_resolver: "dns_resolver"
 			},
+			{ tag: 'dns_local', address: 'local', detour: 'DIRECT' },
+			{ tag: 'dns_noerror', address: 'rcode://success' },
 			{
 				tag: "dns_resolver",
 				address: "223.5.5.5",
@@ -137,48 +117,16 @@ export const SING_BOX_CONFIG_V1_11 = {
 				outbound: "any",
 				server: "dns_resolver"
 			},
-			// Direct mode must not depend on a proxy node for DNS resolution.
-			{
-				clash_mode: "direct",
-				query_type: [
-					"A",
-					"AAAA",
-					"CNAME"
-				],
-				server: "dns_direct"
-			},
+			{ query_type: ['AAAA'], ...LEGACY_NOERROR },
 			...DIRECT_DNS_RULES,
-			// Unclassified domains need real IPs so private/custom CIDR routing can match.
-			{
-				rule_set: "geolocation-!cn",
-				query_type: [
-					"A",
-					"AAAA"
-				],
-				server: "dns_fakeip"
-			},
-			{
-				query_type: ["A", "AAAA", "CNAME"],
-				server: "dns_proxy"
-			},
-			{
-				query_type: [
-					"A",
-					"AAAA",
-					"CNAME"
-				],
-				invert: true,
-				server: "dns_direct",
-				disable_cache: true
-			}
+			{ ...FAKE_IP_SCOPE, query_type: ['HTTPS', 'SVCB'], ...LEGACY_NOERROR },
+			FAKE_IP_RULE
 		],
-		final: "dns_direct",
-		strategy: "prefer_ipv4",
+		final: "dns_proxy",
 		independent_cache: true,
 		fakeip: {
 			enabled: true,
-			inet4_range: "198.18.0.0/15",
-			inet6_range: "fc00::/18"
+			inet4_range: "198.18.0.0/15"
 		}
 	},
 	ntp: {

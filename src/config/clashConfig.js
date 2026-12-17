@@ -39,7 +39,7 @@ export const CLASH_CONFIG = {
 	},
 	'dns': {
 		'enable': true,
-		'ipv6': true,
+		'ipv6': false,
 		'respect-rules': true,
 		'enhanced-mode': 'fake-ip',
 		'fake-ip-range': '198.18.0.1/16',
@@ -78,9 +78,8 @@ export const CLASH_CONFIG = {
 		'proxy-server-nameserver': [...DOMESTIC_DOH],
 		'nameserver-policy': {
 			[[...SYSTEM_DIRECT_CLASH_PATTERNS, 'time.*.apple.com'].join(',')]: [...DOMESTIC_DOH],
-			// Domestic and private names resolve domestically, so CDN geolocation
-			// and fake-ip exemptions keep working.
-			'geosite:cn,private': [...DOMESTIC_DOH],
+			'geosite:private': ['system'],
+			'geosite:cn': [...DOMESTIC_DOH],
 			// Known-foreign names resolve abroad, which keeps their answers clean.
 			'geosite:geolocation-!cn': [...FOREIGN_DNS]
 		},

@@ -1,14 +1,15 @@
 import yaml from 'js-yaml';
-import { CLASH_CONFIG, generateRules, generateClashRuleSets, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { CLASH_CONFIG, generateClashRuleSets, getOutbounds, normalizeCustomRules, DIRECT_DEFAULT_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry, buildCountryNameFilter, normalizeHysteria2PortRanges } from '../utils.js';
 import { addProxyWithDedup, durationSeconds } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
-import { emitClashRules, hasUsableClashProvider, isValidClashProxy, pruneClashNameserverPolicy, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
-import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
+import { emitClashRules, getClashDnsRuleSetReferences, getClashDynamicMemberTargets, getClashProviderDialers, hasUsableClashProvider, isConfigMapping, isValidClashProxy, mapClashDnsRuleSets, pruneClashNameserverPolicy, rewriteClashProviderDialers, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
+import { addCycleFreeMembers, findGroupByName, normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { hasSurgeDynamicMembers } from '../parsers/subscription/subscriptionContentParser.js';
 import { InvalidConfigError } from '../services/errors.js';
 import { DEFAULT_UI_DOWNLOAD_URL } from '../config/ruleUrls.js';
+import { hasCustomRuleMatcher, hasProtocolCondition } from '../config/ruleGenerators.js';
 import mihomoContract from '../config/mihomo-contract.json' with { type: 'json' };
 
 function getClashUdpValue(proxy, defaultEnabled = true) {
@@ -20,6 +21,35 @@ function getClashUdpValue(proxy, defaultEnabled = true) {
 
 const MIHOMO_DYNAMIC_MEMBER_FIELDS = ['include-all', 'include-all-proxies', 'include-all-providers'];
 const MIHOMO_DYNAMIC_FILTER_FIELDS = ['filter', 'exclude-filter', 'exclude-type'];
+const MIHOMO_DYNAMIC_FIELDS = [...MIHOMO_DYNAMIC_MEMBER_FIELDS, ...MIHOMO_DYNAMIC_FILTER_FIELDS];
+const VALID_CLASH_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-balance']);
+const CLASH_GROUP_TEST_FIELDS = ['url', 'interval', 'lazy', 'tolerance', 'strategy', 'timeout', 'max-failed-times', 'expected-status'];
+const providerGraphKey = name => `\0provider:${encodeURIComponent(name)}`;
+const proxyGraphKey = name => `\0proxy:${encodeURIComponent(name)}`;
+const WINDOWS_RESERVED_FILENAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function normalizeRuleProviderPath(rawPath) {
+    const normalized = rawPath.trim().replaceAll('\\', '/');
+    const leadingSlash = normalized.startsWith('/');
+    const parts = [];
+    for (const segment of normalized.split('/')) {
+        if (!segment || segment === '.') continue;
+        if (segment === '..' && parts.length > 0 && parts.at(-1) !== '..') parts.pop();
+        else parts.push(segment);
+    }
+    return `${leadingSlash ? '/' : ''}${parts.join('/')}`;
+}
+
+function sanitizeRuleProviderFilename(name) {
+    const cleaned = String(name ?? '')
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .replace(/[. ]+$/g, '')
+        .trim();
+    if (!cleaned || WINDOWS_RESERVED_FILENAME.test(cleaned)) {
+        return cleaned ? `${cleaned}_` : 'rule-provider';
+    }
+    return cleaned;
+}
 
 function hasMihomoDynamicMembers(group, { hasProxies = true, hasProviders = true } = {}) {
     if (group?.['include-all'] && (hasProxies || hasProviders)) return true;
@@ -135,9 +165,12 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
         this.strictInput = true;
         this.subscriptionTarget = 'mihomo';
-        this.customRules = customRules;
+        this.customRules = normalizeCustomRules(customRules);
         this.countryGroupNames = [];
         this.manualGroupName = null;
+        this.createdNodeSelectGroup = false;
+        this.baseRuleProviders = deepCopy(this.config['rule-providers'] ?? {});
+        this.baseDnsReferences = getClashDnsRuleSetReferences(this.config.dns);
         this.enableClashUI = enableClashUI;
         this.externalController = externalController;
         this.externalUiDownloadUrl = externalUiDownloadUrl;
@@ -145,6 +178,50 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
 
     getSupportedConfigFormat() {
         return 'yamlConfig';
+    }
+
+    applyConfigOverrides(overrides, sourceType = null, source) {
+        if (!overrides || (sourceType != null && sourceType !== this.getSupportedConfigFormat())) {
+            super.applyConfigOverrides(overrides, sourceType, source);
+            return;
+        }
+
+        const dns = overrides.dns;
+        const blockedRuleProviders = overrides['rule-providers'];
+        if (isConfigMapping(dns) && isConfigMapping(blockedRuleProviders)) {
+            // A DNS matcher must not bind to an unrelated generated provider with the same name.
+            overrides = { ...overrides, dns: mapClashDnsRuleSets(dns, name =>
+                Object.hasOwn(blockedRuleProviders, name) ? undefined : name) };
+        }
+        if (Object.hasOwn(overrides, 'dns')) {
+            const incomingDns = overrides.dns;
+            if (!isConfigMapping(incomingDns)) this.baseDnsReferences.clear();
+            else for (const [field, references] of this.baseDnsReferences) {
+                if (!Object.hasOwn(incomingDns, field)) continue;
+                const incoming = incomingDns[field];
+                if (field === 'fake-ip-filter' && Array.isArray(incoming)) continue;
+                if (field === 'nameserver-policy' && (isConfigMapping(incoming) || incoming === null)) {
+                    for (const key of Object.keys(incoming ?? {})) references.delete(key);
+                } else {
+                    references.clear();
+                }
+            }
+        }
+
+        const previousProviders = this.config['proxy-providers'];
+        super.applyConfigOverrides(overrides, sourceType, source);
+        if (source && isConfigMapping(overrides['proxy-providers'])) {
+            const accepted = this.config['proxy-providers'];
+            source.providers = Object.keys(overrides['proxy-providers']).flatMap(name => {
+                const provider = accepted[name];
+                return isConfigMapping(provider) && provider !== previousProviders?.[name] ? [provider] : [];
+            });
+        }
+    }
+
+    rewriteSourceReferences(source, resolveName) {
+        super.rewriteSourceReferences(source, resolveName);
+        for (const provider of source.providers ?? []) rewriteClashProviderDialers(provider, resolveName);
     }
 
     /**
@@ -416,8 +493,13 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
     }
 
     hasProxyGroup(name) {
-        const target = normalizeGroupName(name);
-        return (this.config['proxy-groups'] || []).some(group => group && normalizeGroupName(group.name) === target);
+        return Boolean(findGroupByName(this.config['proxy-groups'], name));
+    }
+
+    resolveGroupName(name) {
+        const groups = this.config['proxy-groups'];
+        if (groups?.some(group => group?.name === name)) return name;
+        return findGroupByName(groups, name)?.name ?? name;
     }
 
     hasSelectableSources(proxyList = []) {
@@ -426,6 +508,164 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
 
     shouldIncludeAutoSelectGroup(proxyList = []) {
         return this.includeAutoSelect && this.hasSelectableSources(proxyList);
+    }
+
+    resolveClashGraphTarget(name, groups = this.config['proxy-groups'] ?? []) {
+        if (typeof name !== 'string') return name;
+        if (groups.some(group => group?.name === name)) return normalizeGroupName(name);
+        if (this.getProxies().some(proxy => proxy?.name === name)) return proxyGraphKey(name);
+        return normalizeGroupName(name);
+    }
+
+    addProxyDependencies(graph, groups = this.config['proxy-groups'] ?? []) {
+        for (const proxy of this.getProxies()) {
+            const detour = this.getProxyDetour(proxy);
+            if (!detour) continue;
+            const key = proxyGraphKey(this.getProxyName(proxy));
+            if (!graph.has(key)) graph.set(key, new Set());
+            graph.get(key).add(this.resolveClashGraphTarget(detour, groups));
+        }
+        return graph;
+    }
+
+    addDynamicGroupDependencies(graph, group, groups = this.config['proxy-groups'] ?? []) {
+        if (!group?.name) return;
+        const { proxies, providers, dialers } = getClashDynamicMemberTargets(
+            group,
+            this.getProxies(),
+            this.getAllProviderNames(),
+            this.config['proxy-providers'] ?? {}
+        );
+        if (proxies.length === 0 && providers.length === 0 && dialers.length === 0) return;
+        const source = normalizeGroupName(group.name);
+        const edges = graph.get(source) ?? new Set();
+        graph.set(source, edges);
+        // Dynamic proxy targets come directly from config.proxies and must always bind to proxy vertices.
+        for (const proxyName of proxies) edges.add(proxyGraphKey(proxyName));
+        for (const providerName of providers) edges.add(providerGraphKey(providerName));
+        for (const dialerTarget of dialers) edges.add(this.resolveClashGraphTarget(dialerTarget, groups));
+    }
+
+    rebuildGroupGraphEdges(graph, group, groups = this.config['proxy-groups'] ?? []) {
+        if (!group?.name) return;
+        const source = normalizeGroupName(group.name);
+        const edges = new Set(Array.isArray(group.proxies)
+            ? group.proxies.map(name => this.resolveClashGraphTarget(name, groups))
+            : []);
+        const providerNames = new Set(this.getAllProviderNames());
+        if (Array.isArray(group.use)) {
+            for (const name of group.use) {
+                if (providerNames.has(name)) edges.add(providerGraphKey(name));
+            }
+        }
+        graph.set(source, edges);
+        this.addDynamicGroupDependencies(graph, group, groups);
+    }
+
+    buildClashDependencyGraph(groups) {
+        const graph = new Map();
+        const allGroups = [...(this.config['proxy-groups'] ?? []), ...groups];
+        this.addProxyDependencies(graph, allGroups);
+        const providers = this.config['proxy-providers'] ?? {};
+        for (const [name, provider] of Object.entries(providers)) {
+            graph.set(providerGraphKey(name), new Set(
+                getClashProviderDialers(provider).map(target => this.resolveClashGraphTarget(target, allGroups))
+            ));
+        }
+        for (const group of groups) {
+            this.rebuildGroupGraphEdges(graph, group, allGroups);
+        }
+        return graph;
+    }
+
+    selectCycleFreeTargets(graph, groupName, candidates, groups = this.config['proxy-groups'] ?? [], droppedGroups = new Set()) {
+        const entries = candidates.map(name => ({ name, key: this.resolveClashGraphTarget(name, groups) }));
+        const allowedKeys = new Set(this.selectCountryGroupMembers(graph, groupName, entries.map(({ key }) => key), droppedGroups));
+        return entries.filter(({ key }) => allowedKeys.has(key)).map(({ name }) => name);
+    }
+
+    selectCycleFreeProviders(graph, groupName, candidates) {
+        const namesByKey = new Map(candidates.map(name => [providerGraphKey(name), name]));
+        return addCycleFreeMembers(graph, groupName, [...namesByKey.keys()]).map(key => namesByKey.get(key));
+    }
+
+    addSelectors() {
+        const baseGroups = new Set(this.config['proxy-groups'] ?? []);
+        this.addSystemGroups();
+        const groups = this.config['proxy-groups'];
+        const generated = groups.filter(group => !baseGroups.has(group));
+        const graph = this.buildClashDependencyGraph([...baseGroups]);
+        const groupNames = new Set(groups.map(group => group?.name));
+        const generatedProviders = new Map(generated.map(group => [group, group.use ?? []]));
+        for (const group of generated) delete group.use;
+
+        // Register mandatory dynamic edges from pending imported groups before system selectors accept chained nodes.
+        const dynamicOpts = {
+            hasProxies: this.getProxies().length > 0,
+            hasProviders: this.getAllProviderNames().length > 0
+        };
+        const allKnownGroups = [...groups, ...(this.pendingUserProxyGroups ?? [])];
+        const previewDynamicState = new Map();
+        for (const baseGroup of baseGroups) {
+            const norm = normalizeGroupName(baseGroup?.name);
+            if (norm) previewDynamicState.set(norm, { ...baseGroup });
+        }
+        for (const userGroup of this.pendingUserProxyGroups ?? []) {
+            const norm = normalizeGroupName(userGroup?.name);
+            if (!norm) continue;
+            const hasDynamicUpdate = MIHOMO_DYNAMIC_FIELDS.some(field => Object.hasOwn(userGroup, field));
+            if (previewDynamicState.has(norm)) {
+                if (hasDynamicUpdate) {
+                    const updated = { ...previewDynamicState.get(norm) };
+                    for (const field of MIHOMO_DYNAMIC_FIELDS) {
+                        if (Object.hasOwn(userGroup, field)) updated[field] = userGroup[field];
+                    }
+                    previewDynamicState.set(norm, updated);
+                    this.rebuildGroupGraphEdges(graph, updated, allKnownGroups);
+                }
+            } else if (!groups.some(group => normalizeGroupName(group?.name) === norm) && hasMihomoDynamicMembers(userGroup, dynamicOpts)) {
+                previewDynamicState.set(norm, { ...userGroup });
+                this.addDynamicGroupDependencies(graph, userGroup, allKnownGroups);
+            }
+        }
+
+        // Reserve the system selectors' group-to-group paths before accepting nodes that dial through them.
+        const allowedGroupMembers = new Map(generated.map(group => [group,
+            new Set(this.selectCycleFreeTargets(graph, group.name, (group.proxies ?? []).filter(name => groupNames.has(name)), groups))
+        ]));
+        const addMembers = (group, dependencyGraph = graph, droppedGroups) => {
+            if (!Array.isArray(group.proxies)) return;
+            const nodes = group.proxies.filter(name => !groupNames.has(name));
+            const allowed = allowedGroupMembers.get(group);
+            for (const name of this.selectCycleFreeTargets(dependencyGraph, group.name, nodes, groups, droppedGroups)) allowed.add(name);
+            group.proxies = group.proxies.filter(name => allowed.has(name));
+        };
+
+        const countryNames = new Set(this.countryGroupNames);
+        const countryGroups = new Set(generated.filter(group => countryNames.has(group.name)));
+        for (const group of generated) {
+            if (!countryGroups.has(group)) addMembers(group);
+        }
+        if (countryGroups.size > 0) {
+            const previewGroups = groups.map(group => countryGroups.has(group) ? { ...group, proxies: [] } : group);
+            const preview = new Map([...graph].map(([name, members]) => [name, new Set(members)]));
+            const { graph: previewGraph, droppedGroups } = this.addCountryUserGroupDependencies(preview, previewGroups,
+                new Set([...groupNames].map(normalizeGroupName)), this.countryGroupNames);
+            for (const group of countryGroups) {
+                addMembers(group, previewGraph, droppedGroups);
+                this.selectCycleFreeTargets(graph, group.name, group.proxies, groups);
+            }
+        }
+
+        this.mergeUserProxyGroups(this.pendingUserProxyGroups ?? [], { graph });
+        // Imported dialer groups need their original paths before system selectors can use their providers.
+        for (const group of generated) {
+            const candidates = [...(group.use ?? []), ...generatedProviders.get(group)];
+            const providers = this.selectCycleFreeProviders(graph, group.name, candidates);
+            if (providers.length > 0) group.use = providers;
+            else delete group.use;
+            if (!group.proxies?.length && !group.use?.length) group.proxies = ['DIRECT'];
+        }
     }
 
     addAutoSelectGroup(proxyList) {
@@ -466,7 +706,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         if (!providerOnly || this.groupByCountry || includeAutoSelect) {
             group.proxies = buildNodeSelectMembers({
                 proxyList,
-                translator: this.t,
+                translator: key => this.resolveGroupName(this.t(key)),
                 groupByCountry: this.groupByCountry,
                 manualGroupName: this.manualGroupName,
                 countryGroupNames: this.countryGroupNames,
@@ -478,12 +718,13 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         }
 
         this.config['proxy-groups'].unshift(group);
+        this.createdNodeSelectGroup = true;
     }
 
-    buildSelectGroupMembers(proxyList = [], groupName) {
+    buildSelectGroupMembers(proxyList = []) {
         return buildSelectorMembers({
-            proxyList: groupName ? this.filterCyclicGroupMembers(groupName, proxyList) : proxyList,
-            translator: this.t,
+            proxyList,
+            translator: key => this.resolveGroupName(this.t(key)),
             groupByCountry: this.groupByCountry,
             manualGroupName: this.manualGroupName,
             countryGroupNames: this.countryGroupNames,
@@ -496,7 +737,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             if (outbound !== this.t('outboundNames.Node Select')) {
                 const name = this.t(`outboundNames.${outbound}`);
                 if (!this.hasProxyGroup(name)) {
-                    let proxies = this.buildSelectGroupMembers(proxyList, name);
+                    let proxies = this.buildSelectGroupMembers(proxyList);
                     // For rules that should default to DIRECT, move DIRECT to the front
                     if (DIRECT_DEFAULT_RULES.has(outbound)) {
                         proxies = ['DIRECT', ...proxies.filter(p => p !== 'DIRECT')];
@@ -517,12 +758,19 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         });
     }
 
+    getCustomRuleGroupNames() {
+        return this.customRules
+            .filter(rule => !hasProtocolCondition(rule) && hasCustomRuleMatcher(rule))
+            .filter(({ name }) => !['DIRECT', 'REJECT'].includes(name))
+            .map(({ name }) => this.t(`outboundNames.${name}`));
+    }
+
     addCustomRuleGroups(proxyList) {
         for (const name of this.getCustomRuleGroupNames()) {
             if (this.hasProxyGroup(name)) continue;
             const proxies = buildCustomRuleMembers({
-                proxyList: this.filterCyclicGroupMembers(name, proxyList),
-                translator: this.t,
+                proxyList,
+                translator: key => this.resolveGroupName(this.t(key)),
                 manualGroupName: this.manualGroupName,
                 includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
             });
@@ -536,7 +784,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
     addFallBackGroup(proxyList) {
         const name = this.t('outboundNames.Fall Back');
         if (this.hasProxyGroup(name)) return;
-        const proxies = this.buildSelectGroupMembers(proxyList, name);
+        const proxies = this.buildSelectGroupMembers(proxyList);
         const group = {
             type: "select",
             name,
@@ -574,7 +822,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         const existingNames = new Set((this.config['proxy-groups'] || []).map(g => normalizeGroupName(g?.name)).filter(Boolean));
 
         const manualProxyNames = proxies.map(p => p?.name).filter(Boolean);
-        const manualGroupName = manualProxyNames.length > 0 ? this.t('outboundNames.Manual Switch') : null;
+        const manualGroupName = manualProxyNames.length > 0 ? this.resolveGroupName(this.t('outboundNames.Manual Switch')) : null;
         if (manualGroupName) {
             const manualNorm = normalizeGroupName(manualGroupName);
             if (!existingNames.has(manualNorm)) {
@@ -584,7 +832,6 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     proxies: manualProxyNames
                 };
                 // Add 'use' field if we have proxy-providers
-                const providerNames = this.getAllProviderNames();
                 if (providerNames.length > 0) {
                     group.use = providerNames;
                 }
@@ -594,9 +841,10 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         }
 
         const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b)).map(country => countryGroups[country]);
-        const countryGroupNames = countries.map(({ emoji, name }) => `${emoji} ${name}`);
-        const nodeSelectGroup = this.config['proxy-groups'].find(g => g && g.name === this.t('outboundNames.Node Select'));
-        if (nodeSelectGroup) {
+        const countryGroupNames = countries.map(({ emoji, name }) => this.resolveGroupName(`${emoji} ${name}`));
+        if (this.createdNodeSelectGroup) {
+            const nodeName = this.resolveGroupName(this.t('outboundNames.Node Select'));
+            const nodeSelectGroup = this.config['proxy-groups'].find(group => group?.name === nodeName);
             const providerOnly = providerNames.length > 0 && proxies.length === 0;
             const includeAutoSelect = this.shouldIncludeAutoSelectGroup(this.getProxyList());
             if (providerOnly && countryGroupNames.length === 0 && !manualGroupName && !includeAutoSelect) {
@@ -606,7 +854,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             } else if (Array.isArray(nodeSelectGroup.proxies)) {
                 nodeSelectGroup.proxies = buildNodeSelectMembers({
                     proxyList: [],
-                    translator: this.t,
+                    translator: key => this.resolveGroupName(this.t(key)),
                     groupByCountry: true,
                     manualGroupName,
                     countryGroupNames,
@@ -615,18 +863,14 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             }
         }
 
-        const groups = this.config['proxy-groups'];
-        const { graph, droppedGroups } = this.addCountryUserGroupDependencies(buildGroupMemberGraph(groups), groups, existingNames, countryGroupNames);
-
         countries.forEach(({ emoji, aliases, proxies }, index) => {
             const groupName = countryGroupNames[index];
             const norm = normalizeGroupName(groupName);
             if (!existingNames.has(norm)) {
-                const members = this.selectCountryGroupMembers(graph, groupName, proxies, droppedGroups);
                 const group = {
                     name: groupName,
                     type: 'url-test',
-                    proxies: members.length === 0 && providerNames.length === 0 ? ['DIRECT'] : members,
+                    proxies,
                     url: 'https://www.gstatic.com/generate_204',
                     interval: 300,
                     lazy: false
@@ -660,33 +904,58 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         const proxyList = this.getProxyList();
         const allProviderNames = new Set(this.getAllProviderNames());
 
-        const normalizeRef = name => typeof name === 'string' ? name.trim() : undefined;
-        const groupNames = groups.map(group => group?.name);
-        const validRefs = new Set(['DIRECT', 'REJECT', ...proxyList, ...groupNames].map(normalizeRef).filter(Boolean));
-        const isValidProxyRef = name => validRefs.has(normalizeRef(name));
-        graph ??= this.addProxyDependencies(buildGroupMemberGraph(groups));
+        const validRefs = new Map();
+        const groupRefs = [...groups.map(group => group?.name).filter(Boolean), 'DIRECT', 'REJECT'];
+        const exactRefs = new Set([...groupRefs, ...proxyList]);
+        for (const name of groupRefs) {
+            const normalized = normalizeGroupName(name);
+            if (normalized && !validRefs.has(normalized)) validRefs.set(normalized, name);
+        }
+        graph ??= this.buildClashDependencyGraph(groups);
         const getMembers = group => Array.isArray(group.proxies) ? group.proxies : [];
         const getProviders = group => Array.isArray(group.use) ? group.use : [];
+        const resolveMembers = group => getMembers(group)
+            .map(name => exactRefs.has(name) ? name : validRefs.get(normalizeGroupName(name))).filter(Boolean);
+        const resolveProviders = group => this.selectCycleFreeProviders(graph, group.name,
+            getProviders(group).filter(name => allProviderNames.has(name)));
         const dynamicOpts = { hasProxies: proxyList.length > 0, hasProviders: allProviderNames.size > 0 };
 
+        const allKnownGroups = [...groups, ...userGroups];
+        const previewDynamicState = new Map();
+        for (const userGroup of userGroups) {
+            const existing = findGroupByName(groups, userGroup?.name);
+            if (!existing || !MIHOMO_DYNAMIC_FIELDS.some(field => Object.hasOwn(userGroup, field))) continue;
+            const norm = normalizeGroupName(existing.name);
+            const updated = { ...(previewDynamicState.get(norm) ?? existing) };
+            for (const field of MIHOMO_DYNAMIC_FIELDS) {
+                if (Object.hasOwn(userGroup, field)) updated[field] = userGroup[field];
+            }
+            previewDynamicState.set(norm, updated);
+            this.rebuildGroupGraphEdges(graph, updated, allKnownGroups);
+        }
         // Keep each group's path to an existing source before accepting optional forward references.
         let previousSize;
         do {
             previousSize = validRefs.size;
             for (const group of userGroups) {
-                const name = normalizeRef(group?.name);
+                const name = normalizeGroupName(group?.name);
                 if (!name || validRefs.has(name)) continue;
 
-                const hasProxy = addCycleFreeMembers(graph, name, getMembers(group).filter(isValidProxyRef)).length > 0;
-                const hasProvider = getProviders(group).some(provider => allProviderNames.has(provider));
-                if (hasProxy || hasProvider || hasMihomoDynamicMembers(group, dynamicOpts)) validRefs.add(name);
+                const hasProxy = this.selectCycleFreeTargets(graph, name, resolveMembers(group), allKnownGroups).length > 0;
+                const hasProvider = resolveProviders(group).length > 0;
+                const hasDynamic = hasMihomoDynamicMembers(group, dynamicOpts);
+                if (hasDynamic) this.addDynamicGroupDependencies(graph, group, allKnownGroups);
+                if (hasProxy || hasProvider || hasDynamic) {
+                    validRefs.set(name, group.name);
+                    exactRefs.add(group.name);
+                }
             }
         } while (validRefs.size > previousSize);
 
         userGroups.forEach(userGroup => {
             if (!userGroup?.name) return;
-            const validProxies = addCycleFreeMembers(graph, userGroup.name, getMembers(userGroup).filter(isValidProxyRef));
-            const validProviders = getProviders(userGroup).filter(provider => allProviderNames.has(provider));
+            const validProxies = this.selectCycleFreeTargets(graph, userGroup.name, resolveMembers(userGroup), allKnownGroups);
+            const validProviders = resolveProviders(userGroup);
 
             const existingIndex = findGroupIndexByName(groups, userGroup.name);
 
@@ -710,14 +979,19 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     ])];
                 }
 
-                if (userGroup.type === 'fallback') existing.type = 'fallback';
-                // Preserve user's custom settings (url, interval)
-                if (userGroup.url) existing.url = userGroup.url;
-                if (typeof userGroup.interval === 'number') existing.interval = userGroup.interval;
-                if (typeof userGroup.lazy === 'boolean') existing.lazy = userGroup.lazy;
-                for (const field of [...MIHOMO_DYNAMIC_MEMBER_FIELDS, ...MIHOMO_DYNAMIC_FILTER_FIELDS]) {
+                if (VALID_CLASH_GROUP_TYPES.has(userGroup.type)) {
+                    if (userGroup.type === 'select' && existing.type !== 'select') {
+                        for (const field of CLASH_GROUP_TEST_FIELDS) delete existing[field];
+                    }
+                    existing.type = userGroup.type;
+                }
+                for (const field of CLASH_GROUP_TEST_FIELDS) {
                     if (Object.hasOwn(userGroup, field)) existing[field] = userGroup[field];
                 }
+                for (const field of MIHOMO_DYNAMIC_FIELDS) {
+                    if (Object.hasOwn(userGroup, field)) existing[field] = userGroup[field];
+                }
+                this.rebuildGroupGraphEdges(graph, existing, allKnownGroups);
             } else {
                 const { surgeType, surgeOptions, ...newGroup } = userGroup;
                 if (Array.isArray(newGroup.proxies)) newGroup.proxies = validProxies;
@@ -726,7 +1000,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                 const declaredEmptyTestGroup = ['url-test', 'fallback'].includes(newGroup.type) &&
                     getMembers(userGroup).length === 0 && getProviders(userGroup).length === 0 &&
                     !hasSurgeDynamicMembers(userGroup) && !hasMihomoDynamicMembers(userGroup, dynamicOpts);
-                if (validProxies.length > 0 || validProviders.length > 0 || hasMihomoDynamicMembers(newGroup, dynamicOpts) || declaredEmptyTestGroup) {
+                // Keep a declared provider-only group so validation can report its broken references.
+                const declaresProviders = getProviders(userGroup).length > 0 && VALID_CLASH_GROUP_TYPES.has(newGroup.type);
+                if (validProxies.length > 0 || validProviders.length > 0 || hasMihomoDynamicMembers(newGroup, dynamicOpts) ||
+                    declaredEmptyTestGroup || declaresProviders) {
+                    this.addDynamicGroupDependencies(graph, newGroup, allKnownGroups);
                     groups.push(newGroup);
                 }
             }
@@ -743,18 +1021,19 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         const relay = [...(this.pendingUserProxyGroups ?? []), ...(this.config['proxy-groups'] ?? [])]
             .find(group => group?.type === 'relay');
         if (relay) throw new InvalidConfigError(`Invalid proxy group "${relay.name}": type "relay" is unsupported by Mihomo`);
+        const providers = this.config['proxy-providers'] ?? {};
         const dynamicOpts = {
             hasProxies: this.getProxies().length > 0,
-            hasProviders: this.getAllProviderNames().length > 0
+            hasProviders: Object.keys(providers).length > 0
         };
         (this.config['proxy-groups'] || []).forEach(group => {
-            const requiresMembers = ['select', 'url-test', 'fallback', 'load-balance'].includes(group?.type);
+            const requiresMembers = VALID_CLASH_GROUP_TYPES.has(group?.type);
             if (!requiresMembers) {
                 return;
             }
 
             const hasProxyRefs = Array.isArray(group.proxies) && group.proxies.length > 0;
-            const hasProviderRefs = Array.isArray(group.use) && group.use.length > 0;
+            const hasProviderRefs = Array.isArray(group.use) && group.use.some(name => typeof name === 'string' && Object.hasOwn(providers, name));
             if (hasProxyRefs || hasProviderRefs || hasMihomoDynamicMembers(group, dynamicOpts)) {
                 return;
             }
@@ -764,11 +1043,84 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                 `Invalid proxy group "${groupName}": type "${group.type}" requires at least one proxy or provider reference`
             );
         });
+
+        const finalGroups = this.config['proxy-groups'] || [];
+        const dynamicGroups = finalGroups.filter(group => hasMihomoDynamicMembers(group, dynamicOpts));
+        if (dynamicGroups.length > 0) {
+            const finalGraph = this.buildClashDependencyGraph(finalGroups);
+            for (const group of dynamicGroups) {
+                const source = normalizeGroupName(group.name);
+                const pending = [...(finalGraph.get(source) ?? [])];
+                const visited = new Set();
+                while (pending.length > 0) {
+                    const current = pending.pop();
+                    if (current === source) {
+                        throw new InvalidConfigError(
+                            `Invalid proxy group "${group.name}": dynamic membership creates a circular dialer-proxy dependency`
+                        );
+                    }
+                    if (visited.has(current)) continue;
+                    visited.add(current);
+                    for (const next of finalGraph.get(current) ?? []) pending.push(next);
+                }
+            }
+        }
     }
 
-    // 生成规则
-    generateRules() {
-        return generateRules(this.selectedRules, this.customRules);
+    retainBaseDnsRuleProviders() {
+        const dns = this.config.dns;
+        if (!isConfigMapping(dns) || this.baseDnsReferences.size === 0) return;
+
+        const providers = this.config['rule-providers'];
+        const usedHttpPaths = new Set(Object.values(providers)
+            .filter(provider => provider?.type === 'http' && typeof provider.path === 'string' && provider.path.trim())
+            .map(provider => normalizeRuleProviderPath(provider.path)));
+        const reservedNames = new Set([...Object.keys(providers), ...Object.keys(this.baseRuleProviders)]);
+        for (const references of getClashDnsRuleSetReferences(dns).values()) {
+            for (const names of references.values()) names.forEach(name => reservedNames.add(name));
+        }
+        const resolvedNames = new Map();
+        this.config.dns = mapClashDnsRuleSets(dns, (name, key, field) => {
+            if (!this.baseDnsReferences.get(field)?.has(key) || !Object.hasOwn(this.baseRuleProviders, name)) return name;
+            const baseProvider = this.baseRuleProviders[name];
+            if (!isConfigMapping(baseProvider)) return name;
+            if (resolvedNames.has(name)) return resolvedNames.get(name);
+            let resolvedName = name;
+            if (Object.hasOwn(providers, name)) {
+                const generated = providers[name];
+                const sameDefinition = Object.keys(baseProvider).length === Object.keys(generated).length &&
+                    Object.entries(generated).every(([field, value]) => Object.hasOwn(baseProvider, field) && baseProvider[field] === value);
+                if (sameDefinition) return name;
+
+                resolvedName = `${name}-dns`;
+                for (let suffix = 2; reservedNames.has(resolvedName); suffix++) resolvedName = `${name}-dns-${suffix}`;
+                reservedNames.add(resolvedName);
+            }
+            const providerCopy = deepCopy(baseProvider);
+            if (providerCopy.type === 'http' && typeof providerCopy.path === 'string' && providerCopy.path.trim()) {
+                const normalizedPath = normalizeRuleProviderPath(providerCopy.path);
+                if (usedHttpPaths.has(normalizedPath)) {
+                    // Mihomo reads and writes HTTP rule-provider cache at `path`, so distinct URLs cannot share one path.
+                    const slash = normalizedPath.lastIndexOf('/');
+                    const dir = slash >= 0
+                        ? `${normalizedPath.startsWith('/') ? '' : './'}${normalizedPath.slice(0, slash + 1)}`
+                        : './ruleset/';
+                    const file = slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
+                    const dot = file.lastIndexOf('.');
+                    const ext = dot > 0 ? file.slice(dot) : '';
+                    const safeBase = sanitizeRuleProviderFilename(resolvedName);
+                    let isolatedPath = `${dir}${safeBase}${ext}`;
+                    for (let suffix = 2; usedHttpPaths.has(normalizeRuleProviderPath(isolatedPath)); suffix++) {
+                        isolatedPath = `${dir}${safeBase}-${suffix}${ext}`;
+                    }
+                    providerCopy.path = isolatedPath;
+                }
+                usedHttpPaths.add(normalizeRuleProviderPath(providerCopy.path));
+            }
+            Object.defineProperty(providers, resolvedName, { value: providerCopy, enumerable: true });
+            resolvedNames.set(name, resolvedName);
+            return resolvedName;
+        });
     }
 
     formatConfig() {
@@ -797,15 +1149,16 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             ...site_rule_providers,
             ...ip_rule_providers
         };
+        this.retainBaseDnsRuleProviders();
         pruneClashNameserverPolicy(this.config.dns, this.config['rule-providers']);
-        const ruleResults = emitClashRules(rules, this.t);
+        const ruleResults = emitClashRules(rules, this.t, name => this.resolveGroupName(name));
 
         sanitizeClashProxyGroups(this.config);
         this.validateProxyGroups();
 
         this.config.rules = [
             ...ruleResults,
-            `MATCH,${this.t('outboundNames.Fall Back')}`
+            `MATCH,${this.resolveGroupName(this.t('outboundNames.Fall Back'))}`
         ];
 
         if (this.enableClashUI === false) {

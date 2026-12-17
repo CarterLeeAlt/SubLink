@@ -125,7 +125,7 @@ describe('sing-box DNS server schemas', () => {
             outbounds: [proxy],
             dns: { servers: [server], rules: [], final: 'custom' }
         }, version);
-        expect(config.dns.final).toBe('dns_direct');
+        expect(config.dns.final).toBe('dns_proxy');
         expect(config.dns.rules.length).toBeGreaterThan(0);
         expect(config.dns.servers.map(item => item.tag)).not.toContain('custom');
         for (const item of config.dns.servers) {
@@ -228,16 +228,19 @@ it('merges custom rule sets and remaps references to stripped sing-box direct ou
         ]
     }, '1.14');
     expect(config.route.rule_set).toContainEqual(custom);
-    expect(config.route.rule_set.filter(ruleSet => ruleSet.tag === 'private')).toEqual([
-        expect.objectContaining({ type: 'remote', url: `${SITE_RULE_SET_BASE_URL}private.srs` })
-    ]);
+    expect(config.route.rule_set).toContainEqual({ ...custom, tag: 'private' });
+    expect(config.route.rule_set).toContainEqual(expect.objectContaining({
+        tag: 'sublink-private', type: 'remote', url: `${SITE_RULE_SET_BASE_URL}private.srs`
+    }));
+    expect(config.dns.rules).toContainEqual({ rule_set: ['sublink-private'], server: 'dns_local' });
+    expect(config.route.rules).toContainEqual({ rule_set: ['sublink-private'], outbound: 'DIRECT' });
     expect(config.route.rules).toContainEqual({ rule_set: [custom.tag], outbound: 'DIRECT' });
     expect(config.route.final).toBe('DIRECT');
-    expect(config.dns.servers.find(server => server.tag === 'extra')).not.toHaveProperty('detour');
+    expect(config.dns.servers.find(server => server.tag === 'extra').detour).toBe('DIRECT');
     expect(config.http_clients[0].detour).toBe('DIRECT');
     expect(config.experimental.clash_api.external_ui_download_detour).toBe('DIRECT');
     expect(findOutbound(config, 'Imported').outbounds).toEqual(['DIRECT', proxy.tag]);
-    expect(findOutbound(config, proxy.tag)).not.toHaveProperty('detour');
+    expect(findOutbound(config, proxy.tag).detour).toBe('DIRECT');
     expect(config.outbounds.filter(outbound => outbound.type === 'direct').map(outbound => outbound.tag)).toEqual(['DIRECT']);
 });
 
@@ -262,13 +265,8 @@ it.each(['1.11', '1.12', '1.14'])('rewrites empty direct aliases and preserves c
     expect(config.route.rule_set.find(ruleSet => ruleSet.tag === remote.tag)).toEqual({ ...remote, download_detour: 'DIRECT' });
     const server = config.dns.servers.find(item => item.tag === 'custom-dns');
     const outbound = findOutbound(config, proxy.tag);
-    if (version === '1.11') {
-        expect(server.detour).toBe('DIRECT');
-        expect(outbound.detour).toBe('DIRECT');
-    } else {
-        expect(server).not.toHaveProperty('detour');
-        expect(outbound).not.toHaveProperty('detour');
-    }
+    expect(server.detour).toBe('DIRECT');
+    expect(outbound.detour).toBe('DIRECT');
     expect(findOutbound(config, 'direct')).toBeUndefined();
     expect(findOutbound(config, wan.tag)).toEqual(wan);
     expect(findOutbound(config, 'WAN Select').outbounds).toEqual([wan.tag]);

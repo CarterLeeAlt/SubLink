@@ -15,23 +15,19 @@ export {
 
 // Rules
 export {
-	CUSTOM_RULES,
 	SYSTEM_DIRECT_DOMAINS,
 	SYSTEM_REJECT_DOMAINS,
 	UNIFIED_RULES,
 	PREDEFINED_RULE_SETS,
-	DIRECT_DEFAULT_RULES,
-	SITE_RULE_SETS,
-	IP_RULE_SETS,
-	CLASH_SITE_RULE_SETS,
-	CLASH_IP_RULE_SETS
+	DIRECT_DEFAULT_RULES
 } from './rules.js';
 
 // Rule Generators
 export {
 	getOutbounds,
 	generateRules,
-	getDomainRuleBatches,
+	getRuleBatches,
+	normalizeCustomRules,
 	generateRuleSets,
 	generateClashRuleSets
 } from './ruleGenerators.js';

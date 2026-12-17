@@ -66,6 +66,11 @@ describe('rule selection and translations', () => {
         expect(messages.enableClashUITip).toMatch(/Dashboard/);
         expect(messages.enableClashUITip).toMatch(/9090/);
         expect(messages.externalControllerPlaceholder).toContain('0.0.0.0:9090');
+        expect(messages.customRuleProtocolPlaceholder).toContain('quic,http,ssh');
+        expect(messages.customRuleProtocolPlaceholder).not.toContain('dns');
+        for (const term of ['sing-box', 'Surge', 'HTTP', 'HTTPS', 'QUIC', 'Clash']) {
+            expect(messages.customRuleProtocolTooltip).toContain(term);
+        }
     });
 
     it.each(['clash', 'singbox', 'surge', 'subconverter'])('distinguishes empty and omitted selections in /%s', async (route) => {
@@ -80,10 +85,11 @@ describe('rule selection and translations', () => {
         };
         const empty = await request('[]');
         const omitted = await request();
-        const defaultPreset = route === 'subconverter' ? 'balanced' : 'minimal';
-        expect(omitted).toBe(await request(defaultPreset));
+        expect(omitted).toBe(await request('balanced'));
+        expect(omitted).toBe(await request(''));
+        expect(empty).toBe(await request('["Private"]'));
         const fallback = t('outboundNames.Fall Back');
-        for (const name of PREDEFINED_RULE_SETS[defaultPreset].map(key => t(`outboundNames.${key}`))) {
+        for (const name of PREDEFINED_RULE_SETS.balanced.map(key => t(`outboundNames.${key}`))) {
             expect(omitted).toContain(name);
             expect(empty).not.toContain(name);
         }
@@ -95,7 +101,10 @@ describe('rule selection and translations', () => {
                 expect.objectContaining({ domain: expect.arrayContaining(['captive.apple.com']), outbound: 'DIRECT' }),
                 { domain_suffix: ['work.example'], outbound: 'Work' }
             ]));
-            expect(routing.rules.every(rule => !rule.rule_set)).toBe(true);
+            expect(routing.rules.filter(rule => rule.rule_set || rule.ip_is_private)).toEqual([
+                { rule_set: ['private'], outbound: 'DIRECT' },
+                { ip_is_private: true, outbound: 'DIRECT' }
+            ]);
             return;
         }
 
@@ -105,7 +114,7 @@ describe('rule selection and translations', () => {
             subconverter: ['ruleset=DIRECT,[]DOMAIN,captive.apple.com', 'ruleset=Work,[]DOMAIN-SUFFIX,work.example', `ruleset=${fallback},[]FINAL`]
         };
         for (const line of expected[route]) expect(empty).toContain(line);
-        if (route === 'clash') expect(yaml.load(empty)['rule-providers'] ?? {}).toEqual({});
+        if (route === 'clash') expect(Object.keys(yaml.load(empty)['rule-providers'])).toEqual(['private', 'private-ip']);
     });
 
     it.each(['clash', 'singbox', 'surge', 'subconverter'])('routes Plasma One and Binance fallback domains to Financial ahead of Non-China in /%s', async (route) => {
@@ -410,9 +419,9 @@ describe('form state', () => {
         form.input = subscription().href;
         expect(await form.tryParseSubscriptionUrl(form.input)).toBe('populated');
         expect(form).toMatchObject({
-            selectedPredefinedRule: 'minimal', selectedRules: PREDEFINED_RULE_SETS.minimal, customRules: [], customUA: '',
+            selectedPredefinedRule: 'balanced', selectedRules: PREDEFINED_RULE_SETS.balanced, customRules: [], customUA: '',
             currentConfigId: '', groupByCountry: false, includeAutoSelect: false, enableClashUI: false,
-            externalController: '', externalUiDownloadUrl: '', showAdvanced: false, ...draft, configValidationState: 'success'
+            externalController: '', externalUiDownloadUrl: '', showAdvanced: true, ...draft, configValidationState: 'success'
         });
         expect(localStorage.setItem.mock.calls.map(([key]) => key)).not.toContain('configEditor');
         expect(localStorage.setItem.mock.calls.map(([key]) => key)).not.toContain('configType');
@@ -426,7 +435,7 @@ describe('form state', () => {
         expect(new URL(form.generatedLinks.clash).searchParams.get('selectedRules')).toBe('[]');
         expect(new URL(form.getSubconverterUrl()).searchParams.get('selectedRules')).toBe('[]');
         form.populateFormFromUrl(subscription({ selectedRules: 'unknown', customRules: '{}' }));
-        expect(form).toMatchObject({ selectedPredefinedRule: 'minimal', showAdvanced: false, customRules: [] });
+        expect(form).toMatchObject({ selectedPredefinedRule: 'balanced', showAdvanced: true, customRules: [] });
     });
 
     it('updates previews and copies on edits, and blocks invalid JSON until it is corrected or cleared', async () => {

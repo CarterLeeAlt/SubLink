@@ -1,13 +1,15 @@
 import { isIP } from 'node:net';
-import { SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateRuleSets, generateRules, getDomainRuleBatches, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateRuleSets, generateRules, getRuleBatches, normalizeCustomRules, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { DEFAULT_DNS_RULE_SET_TAGS, SYSTEM_DIRECT_RULE, toCidr } from '../config/ruleGenerators.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry, normalizeHysteria2PortRanges, parseBandwidthMbps } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers as buildSelectorMemberList, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
 import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName } from './helpers/groupNameUtils.js';
 import { DEFAULT_UI_DOWNLOAD_URL } from '../config/ruleUrls.js';
+import { UNIFIED_RULES } from '../config/rules.js';
 import { InvalidConfigError } from '../services/errors.js';
-import { isEmptyDirectOutbound } from '../parsers/subscription/subscriptionContentParser.js';
+import { getLegacySingboxOutboundActions, isEmptyDirectOutbound, migrateLegacySingboxRoutes, rewriteSingboxDnsOutbound, visitSingboxRules } from '../parsers/subscription/subscriptionContentParser.js';
 
 const RULE_SET_HTTP_CLIENT_TAG = 'rule-set-download';
 const ANYTLS_OPTION_KEYS = {
@@ -84,7 +86,21 @@ function isDirectDnsServer(server, outbounds = []) {
 }
 
 function getDnsResolverTag(server) {
-    return server.domain_resolver?.server ?? server.domain_resolver ?? server.address_resolver;
+    return getResolverTag(server.domain_resolver) ?? server.address_resolver;
+}
+
+function getResolverTag(resolver) {
+    return typeof resolver === 'string' ? resolver : resolver?.server;
+}
+
+function getDnsRuleSetTags(rules) {
+    const tags = new Set();
+    visitSingboxRules(rules, rule => {
+        for (const tag of [rule.rule_set].flat()) {
+            if (tag) tags.add(tag);
+        }
+    });
+    return tags;
 }
 
 function isBootstrapSafeDirectDnsServer(server, servers, outbounds, visited = new Set()) {
@@ -115,7 +131,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const defaultBaseConfig = singboxVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
         super(inputString, baseConfig ?? defaultBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
 
-        this.customRules = customRules;
+        this.customRules = normalizeCustomRules(customRules);
         this.countryGroupNames = [];
         this.manualGroupName = null;
         this.enableClashUI = enableClashUI;
@@ -124,6 +140,10 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.singboxVersion = singboxVersion;
         this.droppedOutboundTags = new Set();
         this.dnsDetourSources = new WeakMap();
+        const usesDefaultTemplate = baseConfig == null || baseConfig === defaultBaseConfig;
+        this.templateDnsRules = new Set(usesDefaultTemplate ? this.config.dns.rules : []);
+        this.templateDirectOutbound = usesDefaultTemplate ? this.config.outbounds[0] : undefined;
+        this.templateRoute = usesDefaultTemplate ? this.config.route : undefined;
 
         const proxyDns = this.config.dns?.servers?.find(server => server?.tag === 'dns_proxy');
         const defaultProxyDns = defaultBaseConfig.dns.servers.find(server => server.tag === 'dns_proxy');
@@ -137,30 +157,80 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     }
 
     applyConfigOverrides(overrides, sourceType = null, source) {
-        super.applyConfigOverrides(overrides, sourceType, source);
-        if (sourceType != null && sourceType !== this.getSupportedConfigFormat()) return;
-        if (source) {
-            if (Object.hasOwn(overrides ?? {}, 'route')) source.route = this.config.route;
-            if (Array.isArray(overrides?.http_clients)) source.httpClients = this.config.http_clients;
-            if (Object.hasOwn(overrides ?? {}, 'experimental')) source.clashApi = this.config.experimental?.clash_api;
+        if (!overrides || (sourceType != null && sourceType !== this.getSupportedConfigFormat())) {
+            super.applyConfigOverrides(overrides, sourceType, source);
+            return;
         }
-        if (!Array.isArray(overrides?.__directOutbounds)) return;
 
-        const outbounds = this.config.outbounds ??= [];
-        for (const outbound of overrides.__directOutbounds) {
-            const copy = deepCopy(outbound);
-            if (this.singboxVersion === '1.14') {
-                // sing-box 1.14 removed legacy override_address/override_port fields on direct outbounds.
-                delete copy.override_address;
-                delete copy.override_port;
-            } else if (this.singboxVersion === '1.11') {
-                // sing-box 1.11 does not accept the 1.12+ domain_resolver dial field.
-                delete copy.domain_resolver;
+        const previousRuleSets = this.config.route?.rule_set;
+        const previousHttpClients = this.config.http_clients;
+        const { dns, ...otherOverrides } = overrides;
+        // Install route and dialers first so DNS merging sees their final resolver references.
+        super.applyConfigOverrides(otherOverrides, sourceType, source);
+        if (Array.isArray(overrides.__directOutbounds)) {
+            const outbounds = this.config.outbounds ??= [];
+            for (const outbound of overrides.__directOutbounds) {
+                const copy = deepCopy(outbound);
+                if (this.singboxVersion === '1.14') {
+                    // sing-box 1.14 removed legacy override_address/override_port fields on direct outbounds.
+                    delete copy.override_address;
+                    delete copy.override_port;
+                } else if (this.singboxVersion === '1.11') {
+                    // sing-box 1.11 does not accept the 1.12+ domain_resolver dial field.
+                    delete copy.domain_resolver;
+                }
+                const index = outbounds.findIndex(existing => existing?.tag === copy.tag);
+                if (index < 0) outbounds.push(copy);
+                else outbounds[index] = copy;
+                if (source && copy.detour) (source.dialers ??= []).push(copy);
             }
-            const index = outbounds.findIndex(existing => existing?.tag === copy.tag);
-            if (index < 0) outbounds.push(copy);
-            else outbounds[index] = copy;
-            if (source && copy.detour) (source.dialers ??= []).push(copy);
+        }
+        const previousDnsRules = this.config.dns?.rules;
+        if (Object.hasOwn(overrides, 'dns')) super.applyConfigOverrides({ dns }, sourceType, source);
+
+        const overridesRoute = Object.hasOwn(overrides, 'route');
+        if (source) {
+            if (overridesRoute) {
+                source.route = this.config.route;
+                source.ruleSets = this.config.route?.rule_set;
+            }
+            if (Object.hasOwn(overrides, 'dns')) {
+                source.dns = this.config.dns;
+                if (source.dns?.rules !== previousDnsRules) source.dnsRules = source.dns?.rules;
+            }
+            if (Array.isArray(overrides.endpoints)) source.endpoints = this.config.endpoints;
+            if (Array.isArray(overrides.http_clients)) source.httpClients = this.config.http_clients;
+            if (Object.hasOwn(overrides, 'experimental')) source.clashApi = this.config.experimental?.clash_api;
+        }
+        if (overridesRoute && Array.isArray(previousRuleSets)) {
+            const ruleSets = Array.isArray(this.config.route?.rule_set) ? this.config.route.rule_set : [];
+            const keptTags = new Set(ruleSets.map(ruleSet => ruleSet?.tag));
+            const dnsTags = getDnsRuleSetTags(this.config.dns?.rules);
+            const retained = previousRuleSets.filter(ruleSet => dnsTags.has(ruleSet?.tag) && !keptTags.has(ruleSet.tag));
+            if (retained.length > 0) {
+                this.config.route ??= {};
+                this.config.route.rule_set = [...ruleSets, ...retained];
+            }
+        }
+
+        if (Object.hasOwn(overrides, 'http_clients') && Array.isArray(previousHttpClients)) {
+            const currentClients = Array.isArray(this.config.http_clients) ? this.config.http_clients : [];
+            const existingTags = new Set(currentClients.map(client => client?.tag).filter(Boolean));
+            const referencedTags = new Set();
+            if (typeof this.config.route?.default_http_client === 'string' && this.config.route.default_http_client) {
+                referencedTags.add(this.config.route.default_http_client);
+            }
+            for (const ruleSet of this.config.route?.rule_set ?? []) {
+                if (ruleSet?.type === 'remote' && typeof ruleSet.http_client === 'string' && ruleSet.http_client) {
+                    referencedTags.add(ruleSet.http_client);
+                }
+            }
+            const retainedClients = previousHttpClients.filter(client =>
+                client?.tag && referencedTags.has(client.tag) && !existingTags.has(client.tag));
+            if (retainedClients.length > 0) {
+                // Keep incoming clients first so implicit http_clients[0] stays bound to the override.
+                this.config.http_clients = [...currentClients, ...retainedClients];
+            }
         }
     }
 
@@ -187,7 +257,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         for (const server of result.servers) {
             let detourSource = source;
             const previous = baseServers.get(server.tag);
-            if (server.tag === 'dns_proxy' && !Object.hasOwn(server, 'detour') && previous?.detour) {
+            if (!replacesPolicy && server.tag === 'dns_proxy' && !Object.hasOwn(server, 'detour') && previous?.detour) {
                 server.detour = previous.detour;
                 detourSource = this.dnsDetourSources.get(previous);
             }
@@ -199,7 +269,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
 
         // A full policy can drop unused defaults, but its rules and resolvers still need their targets.
-        const referencedTags = [result.final, ...(Array.isArray(result.rules) ? result.rules.map(rule => rule?.server) : [])];
+        const referencedTags = [result.final];
+        visitSingboxRules(result.rules, rule => referencedTags.push(rule.server));
+        for (const dialer of [...(this.config.outbounds ?? []), ...(this.config.endpoints ?? [])]) {
+            if (dialer !== this.templateDirectOutbound) referencedTags.push(getResolverTag(dialer?.domain_resolver));
+        }
+        if (this.config.route !== this.templateRoute) referencedTags.push(getResolverTag(this.config.route?.default_domain_resolver));
         for (const tag of referencedTags) {
             if (tag && !servers.has(tag) && baseServers.has(tag)) servers.set(tag, baseServers.get(tag));
         }
@@ -217,10 +292,15 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             if (record?.[field]) record[field] = resolveName(record[field]);
         };
         rewrite(source.route, 'final');
+        rewrite(source.route?.default_http_client, 'detour');
         if (Array.isArray(source.route?.rules)) source.route.rules.forEach(rule => rewrite(rule, 'outbound'));
-        if (Array.isArray(source.route?.rule_set)) source.route.rule_set.forEach(ruleSet => rewrite(ruleSet, 'download_detour'));
+        if (Array.isArray(source.ruleSets)) source.ruleSets.forEach(ruleSet => {
+            rewrite(ruleSet, 'download_detour');
+            rewrite(ruleSet?.http_client, 'detour');
+        });
+        visitSingboxRules(source.dnsRules, rule => rewriteSingboxDnsOutbound(rule, resolveName));
         rewrite(source.clashApi, 'external_ui_download_detour');
-        for (const record of [...(source.dialers ?? []), ...(source.httpClients ?? [])]) rewrite(record, 'detour');
+        for (const record of [...(source.dialers ?? []), ...(source.httpClients ?? []), ...(source.endpoints ?? [])]) rewrite(record, 'detour');
     }
 
     getProxyCollection() {
@@ -363,9 +443,29 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     }
 
     addCustomItems(customItems) {
+        const outbounds = this.config.outbounds ??= [];
+        const directTag = this.getDirectOutboundTag();
+        if (directTag === 'DIRECT' && !outbounds.some(outbound => outbound?.tag === directTag)) {
+            outbounds.push({ type: 'direct', tag: directTag });
+        }
+        if (directTag !== 'DIRECT') {
+            // Native imports normalize empty direct aliases before the builder chooses its direct outbound.
+            const resolveDirect = tag => tag === 'DIRECT' ? directTag : tag;
+            for (const source of this.configSources) this.rewriteSourceReferences(source, resolveDirect);
+            for (const proxy of customItems) {
+                if (this.proxySources.get(proxy)?.type === 'singboxConfig') {
+                    this.rewriteProxyDetour(proxy, resolveDirect(this.getProxyDetour(proxy)));
+                }
+            }
+        }
         super.addCustomItems(customItems);
         // Prune broken proxy detour chains after dedup so selector and custom-rule group creation sees the true proxy set.
         this.pruneDroppedOutboundReferences({ validateExternal: false });
+    }
+
+    pruneSourceChains(proxies, source, otherProxyNames) {
+        for (const tag of this.getEndpointTags()) source.droppedNames?.delete(tag);
+        return super.pruneSourceChains(proxies, source, otherProxyNames);
     }
 
     addProxyToConfig(proxy) {
@@ -386,6 +486,21 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     hasOutboundTag(tag) {
         const target = normalizeGroupName(tag);
         return (this.config.outbounds || []).some(outbound => normalizeGroupName(outbound?.tag) === target);
+    }
+
+    getDirectOutboundTag() {
+        const outbounds = this.config.outbounds ?? [];
+        if (outbounds.some(outbound => outbound?.tag === 'DIRECT')) return 'DIRECT';
+        return outbounds.find(outbound => outbound?.type === 'direct' && outbound.tag)?.tag ?? 'DIRECT';
+    }
+
+    getEndpointTags() {
+        return (this.config.endpoints ?? []).map(endpoint => endpoint?.tag).filter(Boolean);
+    }
+
+    useDirectOutbound(members) {
+        const directTag = this.getDirectOutboundTag();
+        return uniqueNames(members.map(member => member === 'DIRECT' ? directTag : member));
     }
 
     hasAutoSelectCandidates(proxyList = this.getProxyList()) {
@@ -427,14 +542,14 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const group = {
             type: "selector",
             tag,
-            outbounds: members
+            outbounds: this.useDirectOutbound(members)
         };
 
         this.config.outbounds.unshift(group);
     }
 
     buildSelectorMembers(proxyList = [], groupName) {
-        return buildSelectorMemberList({
+        return this.useDirectOutbound(buildSelectorMemberList({
             proxyList: groupName ? this.filterCyclicGroupMembers(groupName, proxyList) : proxyList,
             translator: this.t,
             groupByCountry: this.groupByCountry,
@@ -442,7 +557,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             countryGroupNames: this.countryGroupNames,
             includeAutoSelect: this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList),
             includeReject: false
-        });
+        }));
     }
 
     addOutboundGroups(outbounds, proxyList) {
@@ -456,7 +571,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 let selectorMembers = this.buildSelectorMembers(proxyList, tag);
                 // For rules that should default to DIRECT, move DIRECT to the front
                 if (DIRECT_DEFAULT_RULES.has(outbound)) {
-                    selectorMembers = ['DIRECT', ...selectorMembers.filter(p => p !== 'DIRECT')];
+                    const directTag = this.getDirectOutboundTag();
+                    selectorMembers = [directTag, ...selectorMembers.filter(member => member !== directTag)];
                 }
                 this.config.outbounds.push({
                     type: "selector",
@@ -478,7 +594,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 includeAutoSelect,
                 includeReject: false
             });
-            this.config.outbounds.push({ type: 'selector', tag, outbounds });
+            this.config.outbounds.push({ type: 'selector', tag, outbounds: this.useDirectOutbound(outbounds) });
         }
     }
 
@@ -520,7 +636,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const nodeSelectTag = this.t('outboundNames.Node Select');
         const nodeSelectGroup = this.config.outbounds.find(o => normalizeGroupName(o?.tag) === normalizeGroupName(nodeSelectTag));
         if (Array.isArray(nodeSelectGroup?.outbounds)) {
-            nodeSelectGroup.outbounds = buildNodeSelectMembers({
+            nodeSelectGroup.outbounds = this.useDirectOutbound(buildNodeSelectMembers({
                 proxyList: [],
                 translator: this.t,
                 groupByCountry: true,
@@ -528,7 +644,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 countryGroupNames,
                 includeAutoSelect: this.includeAutoSelect && this.hasAutoSelectCandidates(),
                 includeReject: false
-            });
+            }));
         }
 
         const { graph, droppedGroups } = this.addCountryUserGroupDependencies(
@@ -544,7 +660,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 this.config.outbounds.push({
                     tag: groupName,
                     type: 'urltest',
-                    outbounds: members.length ? members : ['DIRECT']
+                    outbounds: members.length ? members : [this.getDirectOutboundTag()]
                 });
                 existingTags.add(norm);
             }
@@ -574,7 +690,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             .filter(o => ['selector', 'urltest', 'direct'].includes(o?.type))
             .map(o => o.type === 'direct' ? o.tag : normalizeGroupName(o.tag))
             .filter(Boolean);
-        const validRefs = new Set(['DIRECT', ...proxyList, ...existingRefs]);
+        const validRefs = new Set([this.getDirectOutboundTag(), ...proxyList, ...existingRefs, ...this.getEndpointTags()]);
         graph ??= this.addProxyDependencies(this.buildOutboundGroupGraph(groups));
 
         // Resolve forward references without retaining groups backed only by unsupported providers.
@@ -657,13 +773,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     }
 
     sanitizeLegacySpecialOutbounds() {
-        const legacyTags = new Set(
-            (this.config.outbounds || [])
-                .filter(outbound => outbound?.type === 'block' || outbound?.type === 'dns')
-                .map(outbound => normalizeGroupName(outbound?.tag))
-                .filter(Boolean)
-        );
-        legacyTags.add(normalizeGroupName('REJECT'));
+        const actions = getLegacySingboxOutboundActions(this.config.outbounds ?? []);
+        migrateLegacySingboxRoutes(this.config.route, actions);
+        const legacyTags = new Set([...actions.keys()].map(normalizeGroupName));
 
         this.config.outbounds = (this.config.outbounds || [])
             .filter(outbound => !legacyTags.has(normalizeGroupName(outbound?.tag)))
@@ -690,13 +802,14 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
         });
 
-        const dropped = new Set([...this.droppedOutboundTags].filter(tag => !tagCounts.has(tag)));
+        const endpointTags = new Set(this.getEndpointTags());
+        const dropped = new Set([...this.droppedOutboundTags].filter(tag => !tagCounts.has(tag) && !endpointTags.has(tag)));
         const dropTag = (tag) => {
             if (!tag) return;
             const next = (tagCounts.get(tag) || 1) - 1;
             if (next <= 0) {
                 tagCounts.delete(tag);
-                dropped.add(tag);
+                if (!endpointTags.has(tag)) dropped.add(tag);
             } else {
                 tagCounts.set(tag, next);
             }
@@ -748,6 +861,20 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
         }
 
+        const defaultClientDetour = this.config.route?.default_http_client?.detour;
+        if (defaultClientDetour && dropped.has(defaultClientDetour)) {
+            throw new InvalidConfigError(`Default HTTP client detours through filtered outbound "${defaultClientDetour}"`);
+        }
+
+        for (const ruleSet of this.config.route?.rule_set ?? []) {
+            if (ruleSet?.type !== 'remote') continue;
+            for (const detour of [ruleSet.download_detour, ruleSet.http_client?.detour]) {
+                if (detour && dropped.has(detour)) {
+                    throw new InvalidConfigError(`Rule set "${ruleSet.tag || 'unnamed'}" downloads through filtered outbound "${detour}"`);
+                }
+            }
+        }
+
         const uiDetour = this.config.experimental?.clash_api?.external_ui_download_detour;
         if (uiDetour && dropped.has(uiDetour)) {
             throw new InvalidConfigError(`Clash API UI download detours through filtered outbound "${uiDetour}"`);
@@ -756,7 +883,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
     buildRouteTarget(rule) {
         if (rule?.outbound === 'DIRECT') {
-            return { outbound: 'DIRECT' };
+            return { outbound: this.getDirectOutboundTag() };
         }
         if (rule?.outbound === 'REJECT') {
             return { action: 'reject' };
@@ -771,22 +898,59 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
      * in 1.16, issue #401), so >=1.14 gets an explicit shared HTTP client
      * while older versions get the legacy per-rule-set field.
      */
-    configureRuleSetDownload() {
+    configureRuleSetDownload(directTag) {
+        const ruleSets = this.config.route.rule_set;
+        const clients = this.config.http_clients ?? [];
+        const resolveClient = client => typeof client === 'string' ? clients.find(entry => entry?.tag === client) : client;
+        const resolveNamedClient = (client, contextLabel) => {
+            if (typeof client !== 'string') return client;
+            const found = clients.find(entry => entry?.tag === client);
+            if (!found) throw new InvalidConfigError(`${contextLabel} references unknown HTTP client "${client}"`);
+            return found;
+        };
         if (this.singboxVersion === '1.14') {
             if (!this.config.route.default_http_client) {
-                if (!Array.isArray(this.config.http_clients) || this.config.http_clients.length === 0) {
-                    this.config.http_clients = [{ tag: RULE_SET_HTTP_CLIENT_TAG, detour: 'DIRECT' }];
-                }
+                if (clients.length === 0) this.config.http_clients = [{ tag: RULE_SET_HTTP_CLIENT_TAG, detour: directTag }];
                 this.config.route.default_http_client = this.config.http_clients[0].tag;
+            } else if (typeof this.config.route.default_http_client === 'string') {
+                resolveNamedClient(this.config.route.default_http_client, 'Default HTTP client');
             }
-            this.ensureDownloadTargetNotEmptyDirect();
-            return;
+            for (const ruleSet of ruleSets) {
+                if (ruleSet?.type === 'remote' && !ruleSet.download_detour && typeof ruleSet.http_client === 'string' && ruleSet.http_client !== '') {
+                    resolveNamedClient(ruleSet.http_client, `Rule set "${ruleSet.tag || 'unnamed'}"`);
+                }
+            }
+        } else {
+            // sing-box 1.14 falls back to the first declared HTTP client when route.default_http_client is unset.
+            const hasDefaultClient = this.config.route.default_http_client != null && this.config.route.default_http_client !== '';
+            const defaultClient = hasDefaultClient
+                ? resolveNamedClient(this.config.route.default_http_client, 'Default HTTP client')
+                : clients[0];
+            for (const ruleSet of ruleSets) {
+                if (ruleSet?.type === 'remote' && !ruleSet.download_detour) {
+                    const hasExplicitClient = ruleSet.http_client != null && ruleSet.http_client !== '';
+                    const effectiveClient = hasExplicitClient
+                        ? resolveNamedClient(ruleSet.http_client, `Rule set "${ruleSet.tag || 'unnamed'}"`)
+                        : defaultClient;
+                    ruleSet.download_detour = effectiveClient?.detour || directTag;
+                }
+                delete ruleSet.http_client;
+            }
+            delete this.config.route.default_http_client;
+            delete this.config.http_clients;
         }
-        this.config.route.rule_set.forEach(ruleSet => {
-            if (ruleSet?.type === 'remote' && !ruleSet.download_detour) {
-                ruleSet.download_detour = 'DIRECT';
+
+        if (this.singboxVersion !== '1.11') {
+            const downloadTags = new Set((this.config.http_clients ?? []).map(client => client?.detour));
+            downloadTags.add(resolveClient(this.config.route.default_http_client)?.detour);
+            for (const ruleSet of ruleSets) {
+                if (ruleSet?.type === 'remote') {
+                    downloadTags.add(ruleSet.download_detour);
+                    downloadTags.add(resolveClient(ruleSet.http_client)?.detour);
+                }
             }
-        });
+            this.ensureDownloadTargetsHaveResolvers(downloadTags);
+        }
     }
 
     /**
@@ -796,27 +960,86 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
      * domain_resolver so it is no longer empty; mirroring
      * route.default_domain_resolver keeps this a no-op.
      */
-    ensureDownloadTargetNotEmptyDirect() {
-        const clientTag = this.config.route.default_http_client;
-        const client = (this.config.http_clients || []).find(c => c?.tag === clientTag);
-        if (!client?.detour) return;
-        const target = (this.config.outbounds || []).find(o => o?.tag === client.detour);
-        if (!isEmptyDirectOutbound(target)) return;
-        const routeResolver = this.config.route.default_domain_resolver;
-        const resolver = routeResolver?.server ?? routeResolver ??
+    ensureDownloadTargetsHaveResolvers(downloadTags) {
+        const targets = this.config.outbounds.filter(outbound => downloadTags.has(outbound?.tag) && isEmptyDirectOutbound(outbound));
+        if (targets.length === 0) return;
+        const resolver = getResolverTag(this.config.route.default_domain_resolver) ??
             pickDirectDnsResolverTag(this.config.dns?.servers ?? [], this.config.outbounds);
         if (resolver) {
-            target.domain_resolver = resolver;
+            for (const target of targets) target.domain_resolver = resolver;
         }
+    }
+
+    mergeRuleSets() {
+        const existingRuleSets = Array.isArray(this.config.route.rule_set) ? this.config.route.rule_set : [];
+        const dnsRules = this.config.dns?.rules;
+        const templateDnsRules = Array.isArray(dnsRules) ? dnsRules.filter(rule => this.templateDnsRules.has(rule)) : [];
+        const dnsTags = getDnsRuleSetTags(dnsRules);
+        const templateTags = getDnsRuleSetTags(templateDnsRules);
+        const existingByTag = new Map(existingRuleSets.map(ruleSet => [ruleSet.tag, ruleSet]));
+        const requiredDnsSites = DEFAULT_DNS_RULE_SET_TAGS.filter(tag =>
+            dnsTags.has(tag) && (templateTags.has(tag) || !existingByTag.has(tag)));
+        const { site_rule_sets, ip_rule_sets } = generateRuleSets(this.selectedRules, this.customRules, { requiredDnsSites });
+        const generated = [...site_rule_sets, ...ip_rule_sets];
+        const occupied = new Set([...existingByTag.keys(), ...generated.map(ruleSet => ruleSet.tag)]);
+        const renamed = new Map();
+        const merged = [...existingRuleSets];
+        for (const ruleSet of generated) {
+            const existing = existingByTag.get(ruleSet.tag);
+            if (!existing) {
+                merged.push(ruleSet);
+                continue;
+            }
+            if (Object.keys(existing).length === Object.keys(ruleSet).length &&
+                Object.entries(ruleSet).every(([key, value]) => existing[key] === value)) continue;
+
+            const prefix = `sublink-${ruleSet.tag}`;
+            let tag = prefix;
+            for (let suffix = 2; occupied.has(tag); suffix++) tag = `${prefix}-${suffix}`;
+            occupied.add(tag);
+            renamed.set(ruleSet.tag, tag);
+            merged.push({ ...ruleSet, tag });
+        }
+
+        this.config.route.rule_set = merged;
+        const resolveTag = tag => renamed.get(tag) ?? tag;
+        visitSingboxRules(templateDnsRules, rule => {
+            if (typeof rule.rule_set === 'string') rule.rule_set = resolveTag(rule.rule_set);
+            if (Array.isArray(rule.rule_set)) rule.rule_set = rule.rule_set.map(resolveTag);
+        });
+        return resolveTag;
+    }
+
+    addInlineFakeIpDnsRules(dnsServers) {
+        const dnsRules = this.config.dns?.rules;
+        if (!Array.isArray(dnsRules) || !dnsServers.some(server => server?.tag === 'dns_fakeip')) return;
+        const fakeIpIndex = dnsRules.findIndex(rule => rule?.server === 'dns_fakeip');
+        if (fakeIpIndex === -1) return;
+
+        const selected = new Set(this.getOutboundsList());
+        const proxyRules = UNIFIED_RULES.filter(({ name }) => selected.has(name) && !DIRECT_DEFAULT_RULES.has(name));
+        const queryType = dnsRules[fakeIpIndex].query_type ?? ['A'];
+        const noerror = this.singboxVersion !== '1.11'
+            ? { action: 'predefined', rcode: 'NOERROR' }
+            : dnsServers.some(server => server?.tag === 'dns_noerror')
+                ? { server: 'dns_noerror', disable_cache: true }
+                : null;
+        const inlineRules = [];
+        for (const field of ['domain', 'domain_suffix']) {
+            const values = [...new Set(proxyRules.flatMap(rule => rule[field] ?? []))];
+            if (values.length === 0) continue;
+            // Keep the empty response and Fake-IP scopes identical for this matcher.
+            if (noerror) inlineRules.push({ [field]: values, query_type: ['HTTPS', 'SVCB'], ...noerror });
+            inlineRules.push({ [field]: values, query_type: queryType, server: 'dns_fakeip' });
+        }
+        dnsRules.splice(fakeIpIndex + 1, 0, ...inlineRules);
     }
 
     formatConfig() {
         const rules = generateRules(this.selectedRules, this.customRules);
-        const { site_rule_sets, ip_rule_sets } = generateRuleSets(this.selectedRules, this.customRules);
 
         // Upstream configs can define route options without supplying any rules.
         this.config.route ??= {};
-        this.config.route.rules ??= [];
 
         // Official sing-box rejects provider extensions, including those in custom templates.
         delete this.config.outbound_providers;
@@ -825,9 +1048,24 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         });
         this.validateOutbounds();
         this.sanitizeLegacySpecialOutbounds();
+        const inheritedRules = Array.isArray(this.config.route.rules) ? [...this.config.route.rules] : [];
+        this.config.route.rules = [];
+        const directTag = this.getDirectOutboundTag();
 
         const dnsServers = this.config.dns?.servers ?? [];
+        if (directTag !== 'DIRECT') {
+            for (const server of dnsServers) {
+                if (server?.detour === 'DIRECT') server.detour = directTag;
+            }
+        }
+        this.addInlineFakeIpDnsRules(dnsServers);
         if (this.singboxVersion !== '1.11') {
+            const direct = this.templateDirectOutbound;
+            if (direct?.domain_resolver && this.hasConfigOverride('dns') &&
+                !dnsServers.some(server => server?.tag === direct.domain_resolver)) {
+                // A complete DNS override can remove the resolver used by the inherited DIRECT outbound.
+                delete direct.domain_resolver;
+            }
             const emptyDirectTags = new Set(this.config.outbounds.filter(isEmptyDirectOutbound).map(outbound => outbound.tag));
             // With no dial options on the direct target, omitting the detour gives the same direct connection.
             for (const dialer of [...dnsServers, ...this.config.outbounds]) {
@@ -836,8 +1074,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
 
         const routeResolver = this.config.route.default_domain_resolver;
-        const resolverTag = routeResolver?.server ?? routeResolver;
-        const removedInheritedResolver = Boolean(resolverTag) && this.hasConfigOverride('dns') && !this.hasConfigOverride('route') &&
+        const resolverTag = getResolverTag(routeResolver);
+        const removedInheritedResolver = this.config.route === this.templateRoute && Boolean(resolverTag) && this.hasConfigOverride('dns') &&
             !dnsServers.some(server => server?.tag === resolverTag);
         if (removedInheritedResolver) {
             // A complete DNS override can remove the server used by the inherited route.
@@ -852,19 +1090,26 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
         }
 
-        const existingRuleSets = Array.isArray(this.config.route.rule_set) ? this.config.route.rule_set : [];
-        const ruleSetsByTag = new Map(existingRuleSets.map(ruleSet => [ruleSet.tag, ruleSet]));
-        for (const ruleSet of [...site_rule_sets, ...ip_rule_sets]) {
-            ruleSetsByTag.set(ruleSet.tag, ruleSet);
-        }
-        this.config.route.rule_set = [...ruleSetsByTag.values()];
-        this.configureRuleSetDownload();
+        const resolveRuleSetTag = this.mergeRuleSets();
 
-        const attachProtocolIfNeeded = (entry, rule) => {
-            if (Array.isArray(rule?.protocol) && rule.protocol.length > 0) {
+        // Only generated custom rules carry protocol conditions. Keep their input order across matcher types.
+        const isDns = protocol => protocol.toLowerCase() === 'dns';
+        const preHijackDnsRules = new Map(rules
+            .filter(rule => rule.protocol?.some(isDns))
+            .map(rule => [rule, []]));
+        const addRoute = (rule, matcher, targetRules = this.config.route.rules) => {
+            const dnsRules = preHijackDnsRules.get(rule);
+            const entry = { ...matcher, ...this.buildRouteTarget(rule) };
+            if (dnsRules) {
+                dnsRules.push({ ...entry, protocol: ['dns'] });
+                const otherProtocols = rule.protocol.filter(protocol => !isDns(protocol));
+                if (otherProtocols.length > 0) targetRules.push({ ...entry, protocol: otherProtocols });
+                return;
+            }
+            if (rule.protocol?.length) {
                 entry.protocol = rule.protocol;
             }
-            return entry;
+            targetRules.push(entry);
         };
 
         const hasMatchValues = (value) => {
@@ -874,60 +1119,49 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         };
 
         rules.filter(rule => Array.isArray(rule.src_ip_cidr) && rule.src_ip_cidr.length > 0).map(rule => {
-            this.config.route.rules.push(attachProtocolIfNeeded({
-                source_ip_cidr: rule.src_ip_cidr,
-                ...this.buildRouteTarget(rule)
-            }, rule));
+            addRoute(rule, { source_ip_cidr: rule.src_ip_cidr.map(toCidr) });
         });
 
-        for (const batch of getDomainRuleBatches(rules)) {
-            batch.filter(rule => hasMatchValues(rule.domain)).forEach(rule => {
-                this.config.route.rules.push(attachProtocolIfNeeded({
-                    domain: rule.domain,
-                    ...this.buildRouteTarget(rule)
-                }, rule));
-            });
-
-            batch.filter(rule => hasMatchValues(rule.domain_suffix) || hasMatchValues(rule.domain_keyword)).forEach(rule => {
-                const entry = this.buildRouteTarget(rule);
-                if (hasMatchValues(rule.domain_suffix)) entry.domain_suffix = rule.domain_suffix;
-                if (hasMatchValues(rule.domain_keyword)) entry.domain_keyword = rule.domain_keyword;
-                this.config.route.rules.push(attachProtocolIfNeeded(entry, rule));
-            });
+        const batches = getRuleBatches(rules);
+        const predefinedRules = [];
+        const rulesForBatch = batch => inheritedRules.length > 0 && batch === batches.at(-1)
+            ? predefinedRules : this.config.route.rules;
+        for (const batch of batches) {
+            const targets = rulesForBatch(batch);
+            for (const field of ['domain', 'domain_suffix', 'domain_keyword']) {
+                batch.filter(rule => hasMatchValues(rule[field])).forEach(rule => {
+                    addRoute(rule, { [field]: rule[field] }, targets);
+                });
+            }
 
             batch.filter(rule => rule.site_rules[0]).forEach(rule => {
-                this.config.route.rules.push(attachProtocolIfNeeded({
-                    rule_set: [...rule.site_rules],
-                    ...this.buildRouteTarget(rule)
-                }, rule));
+                addRoute(rule, { rule_set: rule.site_rules.map(resolveRuleSetTag) }, targets);
             });
 
             for (const rule of batch) {
                 const hasOtherMatcher = [rule.src_ip_cidr, rule.domain, rule.domain_suffix, rule.domain_keyword,
                     rule.site_rules, rule.ip_rules, rule.ip_cidr].some(hasMatchValues);
                 if (hasMatchValues(rule.protocol) && !hasOtherMatcher) {
-                    this.config.route.rules.push({ protocol: rule.protocol, ...this.buildRouteTarget(rule) });
+                    addRoute(rule, {}, targets);
                 }
             }
         }
 
         // Custom IP rules must be able to override predefined GeoIP matches.
-        const predefinedStart = this.customRules?.length ?? 0;
-        for (const batch of [rules.slice(0, predefinedStart), rules.slice(predefinedStart)]) {
-            batch.filter(rule => rule.ip_rules[0]).forEach(rule => {
-                this.config.route.rules.push(attachProtocolIfNeeded({
-                    rule_set: rule.ip_rules.map(ip => ip.trim()).filter(Boolean).map(ip => `${ip}-ip`),
-                    ...this.buildRouteTarget(rule)
-                }, rule));
+        for (const batch of batches) {
+            const targets = rulesForBatch(batch);
+            batch.filter(rule => hasMatchValues(rule.ip_cidr)).forEach(rule => {
+                addRoute(rule, { ip_cidr: rule.ip_cidr }, targets);
             });
 
-            batch.filter(rule => hasMatchValues(rule.ip_cidr)).forEach(rule => {
-                this.config.route.rules.push(attachProtocolIfNeeded({
-                    ip_cidr: rule.ip_cidr,
-                    ...this.buildRouteTarget(rule)
-                }, rule));
+            batch.filter(rule => rule.ip_rules[0]).forEach(rule => {
+                const matcher = rule === SYSTEM_DIRECT_RULE
+                    ? { ip_is_private: true }
+                    : { rule_set: rule.ip_rules.map(ip => resolveRuleSetTag(`${ip}-ip`)) };
+                addRoute(rule, matcher, targets);
             });
         }
+        this.config.route.rules.push(...inheritedRules, ...predefinedRules);
 
         // Order matters: sniff first so downstream rules can match on protocol;
         // hijack-dns before clash_mode so DNS never escapes into a selector when
@@ -935,8 +1169,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // currently selected node does, which is fragile).
         this.config.route.rules.unshift(
             { action: 'sniff' },
+            ...Array.from(preHijackDnsRules.values()).flat(),
             { protocol: 'dns', action: 'hijack-dns' },
-            { clash_mode: 'direct', outbound: 'DIRECT' },
+            { clash_mode: 'direct', outbound: directTag },
             { clash_mode: 'global', outbound: this.t('outboundNames.Node Select') }
         );
 
@@ -947,7 +1182,6 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             const defaultExternalController = "0.0.0.0:9090";
             const defaultExternalUi = "./ui";
             const defaultSecret = "";
-            const defaultDownloadDetour = "DIRECT";
             const defaultClashMode = "rule";
 
             this.config.experimental = this.config.experimental || {};
@@ -957,7 +1191,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             const externalUiDownloadUrl = this.externalUiDownloadUrl || existingClashApi.external_ui_download_url || DEFAULT_UI_DOWNLOAD_URL;
             const externalUi = existingClashApi.external_ui || defaultExternalUi;
             const secret = existingClashApi.secret ?? defaultSecret;
-            const externalUiDownloadDetour = existingClashApi.external_ui_download_detour || defaultDownloadDetour;
+            const externalUiDownloadDetour = existingClashApi.external_ui_download_detour || directTag;
             const clashMode = existingClashApi.default_mode || defaultClashMode;
 
             this.config.experimental.clash_api = {
@@ -971,12 +1205,23 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             };
         }
         this.pruneDroppedOutboundReferences();
+        if (this.config.route.__finalReject) {
+            const lastRule = this.config.route.rules.at(-1);
+            if (lastRule?.action !== 'reject' || Object.keys(lastRule).length !== 1) {
+                this.config.route.rules.push({ action: 'reject' });
+            }
+        }
+        delete this.config.route.__finalReject;
+        this.configureRuleSetDownload(directTag);
         if (this.getProxies().length === 0) {
             throw new InvalidConfigError('No valid proxy source: refusing a direct-only subscription');
         }
         const finalOutbound = this.config.route.final;
-        if (!finalOutbound || !this.config.outbounds.some(outbound => outbound?.tag === finalOutbound)) {
-            this.config.route.final = this.t('outboundNames.Fall Back');
+        if (!finalOutbound || (!this.config.outbounds.some(outbound => outbound?.tag === finalOutbound) &&
+            !this.getEndpointTags().includes(finalOutbound))) {
+            const fallback = normalizeGroupName(this.t('outboundNames.Fall Back'));
+            this.config.route.final = this.config.outbounds.find(outbound => normalizeGroupName(outbound?.tag) === fallback)?.tag
+                ?? directTag;
         }
         return this.config;
     }

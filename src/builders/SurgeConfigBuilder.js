@@ -1,12 +1,15 @@
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
-import { groupProxiesByCountry, normalizeHysteria2PortRanges, parseArray, parseBandwidthMbps } from '../utils.js';
-import { SURGE_CONFIG, SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL, generateRules, getDomainRuleBatches, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { deepCopy, groupProxiesByCountry, normalizeHysteria2PortRanges, parseArray, parseBandwidthMbps } from '../utils.js';
+import { SURGE_CONFIG, generateRules, getOutbounds, normalizeCustomRules, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { hasCustomRuleMatcher } from '../config/ruleGenerators.js';
+import { emitSurgeRules, hasUnsupportedSurgeProtocol } from './helpers/surgeProtocolUtils.js';
+import { isConfigMapping } from './helpers/clashConfigUtils.js';
 import { addProxyWithDedup, durationSeconds } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
 import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName } from './helpers/groupNameUtils.js';
 import { formatSurgeGroupListOption, hasSurgeExternalMembers, parseSurgeGroupListOption, parseSurgeProxyGroupLine } from '../parsers/subscription/subscriptionContentParser.js';
 import { InvalidConfigError } from '../services/errors.js';
-import { splitSurgeParts } from '../utils/surgeConfigParser.js';
+import { splitSurgeParts, stripSurgeComment } from '../utils/surgeConfigParser.js';
 
 function getWebSocketOptions(transport) {
     const headers = Object.entries(transport.headers ?? {}).flatMap(([key, values]) => {
@@ -22,6 +25,7 @@ function getWebSocketOptions(transport) {
     return `, ws=true${path}${headers.length ? `, ws-headers=${quoteSurgeOption(headers.join('|'))}` : ''}`;
 }
 
+const SURGE_BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-TINYGIF', 'REJECT-DROP', 'REJECT-NO-DROP', 'COMPATIBLE']);
 const quoteSurgeOption = value => /[,;"]/.test(value) ? `"${value.replace(/["\\]/g, '\\$&')}"` : value;
 const unquoteSurgeOption = value => typeof value === 'string' ? value.trim().replace(/^"(.*)"$/, '$1') : undefined;
 const underlyingOption = /^\s*underlying-proxy\s*=\s*(.*)$/;
@@ -41,14 +45,33 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         const resolvedBaseConfig = baseConfig ?? SURGE_CONFIG;
         super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
         this.config['proxy-groups'] ||= [];
-        this.customRules = customRules;
+        this.customRules = normalizeCustomRules(customRules);
         this.subscriptionUrl = null;
         this.countryGroupNames = [];
         this.manualGroupName = null;
+        this.baseRules = Array.isArray(this.config.rules) ? [...this.config.rules] : [];
+        const rulesets = resolvedBaseConfig.rulesets;
+        this.baseRulesets = isConfigMapping(rulesets) ? Object.entries(rulesets)
+            .filter(([, entries]) => Array.isArray(entries)).map(([name, entries]) => [name, deepCopy(entries)]) : [];
+        delete this.config.rules;
+        delete this.config.rulesets;
     }
 
     getSupportedConfigFormat() {
         return 'surgeConfig';
+    }
+
+    applyConfigOverrides(overrides, sourceType = null, source) {
+        const mergeHosts = (sourceType == null || sourceType === this.getSupportedConfigFormat()) && Array.isArray(overrides?.host);
+        const existingHosts = Array.isArray(this.config.host) ? this.config.host : [];
+        super.applyConfigOverrides(overrides, sourceType, source);
+        if (mergeHosts) {
+            const byHostname = new Map();
+            for (const line of [...existingHosts, ...this.config.host]) {
+                if (typeof line === 'string') byHostname.set(line.split('=', 1)[0].trim().toLowerCase(), line);
+            }
+            this.config.host = [...byHostname.values()];
+        }
     }
 
     setSubscriptionUrl(url) {
@@ -380,6 +403,13 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         });
     }
 
+    getCustomRuleGroupNames() {
+        return this.customRules
+            .filter(rule => !hasUnsupportedSurgeProtocol(rule) && hasCustomRuleMatcher(rule))
+            .filter(({ name }) => !['DIRECT', 'REJECT'].includes(name))
+            .map(({ name }) => this.t(`outboundNames.${name}`));
+    }
+
     addCustomRuleGroups(proxyList) {
         for (const name of this.getCustomRuleGroupNames()) {
             if (this.hasProxyGroup(name)) continue;
@@ -581,6 +611,10 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
             });
         }
 
+        if (Array.isArray(this.config.host) && this.config.host.length > 0) {
+            finalConfig.push('\n[Host]', ...this.config.host);
+        }
+
         finalConfig.push('\n[Proxy]');
         finalConfig.push('DIRECT = direct');
         if (this.config.proxies) {
@@ -588,74 +622,44 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         }
 
         finalConfig.push('\n[Proxy Group]');
-        if (this.config['proxy-groups']) {
-            // Convert object-format groups to Surge string format
-            const groupStrings = this.config['proxy-groups'].map(group => {
-                if (typeof group === 'string') {
-                    return group;
-                } else if (group && typeof group === 'object') {
-                    return this.convertObjectGroupToSurgeString(group);
-                }
-                return null;
-            }).filter(g => g != null);
-            finalConfig.push(...groupStrings);
+        const groupStrings = (this.config['proxy-groups'] ?? [])
+            .map(group => typeof group === 'string' ? group : this.convertObjectGroupToSurgeString(group))
+            .filter(group => group != null);
+        finalConfig.push(...groupStrings);
+
+        const baseRules = [];
+        let baseFinalRule;
+        let baseFinalTarget;
+        for (const line of this.baseRules) {
+            if (typeof line !== 'string') continue;
+            const rule = stripSurgeComment(line);
+            if (!rule || rule.startsWith('#')) continue;
+            if (/^FINAL\s*,/i.test(rule)) {
+                baseFinalRule = line;
+                baseFinalTarget = unquoteSurgeOption(splitSurgeParts(rule)[1])?.trim();
+            } else {
+                baseRules.push(line);
+            }
         }
 
         finalConfig.push('\n[Rule]');
 
-        // Rule-Set & Domain Rules & IP Rules:  To reduce DNS leaks and unnecessary DNS queries,
-        // domain & non-IP rules must precede IP rules
-
-        rules.filter(rule => Array.isArray(rule.src_ip_cidr) && rule.src_ip_cidr.length > 0).map(rule => {
-            rule.src_ip_cidr.forEach(cidr => {
-                const value = typeof cidr === 'string' ? cidr.trim() : cidr;
-                if (!value) return;
-
-                const safeValue = typeof value === 'string' ? value.replace(/[\r\n]+/g, '').trim() : value;
-                if (!safeValue) return;
-
-                // Surge supports SRC-IP (single IP). Best-effort: downgrade /32 CIDR to SRC-IP.
-                if (typeof safeValue === 'string' && safeValue.endsWith('/32')) {
-                    finalConfig.push(`SRC-IP,${safeValue.slice(0, -3)},${getOutbound(rule)}`);
-                } else if (typeof safeValue === 'string' && !safeValue.includes('/')) {
-                    finalConfig.push(`SRC-IP,${safeValue},${getOutbound(rule)}`);
-                } else if (typeof safeValue === 'string' && safeValue.includes('/')) {
-                    finalConfig.push(`# SRC-IP-CIDR not supported by Surge, skipped: ${safeValue}`);
-                }
-            });
-        });
-
-        const domainMatchers = [
-            ['domain', 'DOMAIN'],
-            ['domain_suffix', 'DOMAIN-SUFFIX'],
-            ['domain_keyword', 'DOMAIN-KEYWORD']
-        ];
-        for (const batch of getDomainRuleBatches(rules)) {
-            for (const [field, type] of domainMatchers) {
-                batch.filter(rule => rule[field]?.length).forEach(rule => {
-                    rule[field].forEach(value => finalConfig.push(`${type},${value},${getOutbound(rule)}`));
-                });
+        emitSurgeRules(rules, getOutbound, (_rule, _outbound, line) => finalConfig.push(line), {
+            afterSystemDomain: baseRules.length > 0 ? () => finalConfig.push(...baseRules) : undefined,
+            onUnsupported: (rule, protocols) => {
+                const details = `${protocols.join(',')} (${rule.outbound})`.replace(/[\r\n]+/g, ' ');
+                finalConfig.push(`# Unsupported protocol for Surge, skipped: ${details}`);
             }
-            batch.filter(rule => rule.site_rules[0]).forEach(rule => {
-                rule.site_rules.forEach(site => {
-                    finalConfig.push(`RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}${site}.conf,${getOutbound(rule)}`);
-                });
-            });
+        });
+
+        const finalTargets = new Set([...this.getProxyList(),
+            ...groupStrings.map(line => parseSurgeProxyGroupLine(line)?.name).filter(Boolean)]);
+        const hasValidFinal = finalTargets.has(baseFinalTarget) || SURGE_BUILTIN_POLICIES.has(baseFinalTarget?.toUpperCase());
+        finalConfig.push(hasValidFinal ? baseFinalRule : `FINAL,${this.t('outboundNames.Fall Back')}`);
+
+        for (const [name, entries] of this.baseRulesets) {
+            if (entries.length > 0) finalConfig.push(`\n[Ruleset ${name}]`, ...entries);
         }
-
-        rules.filter(rule => rule.ip_rules[0] !== '').map(rule => {
-            rule.ip_rules.forEach(ip => {
-                finalConfig.push(`RULE-SET,${SURGE_IP_RULE_SET_BASEURL}${ip}.txt,${getOutbound(rule)},no-resolve`);
-            });
-        });
-
-        rules.filter(rule => !!rule.ip_cidr).map(rule => {
-            rule.ip_cidr.forEach(cidr => {
-                finalConfig.push(`IP-CIDR,${cidr},${getOutbound(rule)},no-resolve`);
-            });
-        });
-
-        finalConfig.push('FINAL,' + this.t('outboundNames.Fall Back'));
 
         return finalConfig.join('\n');
     }

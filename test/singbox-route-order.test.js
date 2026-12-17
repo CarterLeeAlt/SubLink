@@ -10,6 +10,36 @@ import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
  * toggle keeps DNS on the hijack path.
  */
 describe('sing-box route.rules: hijack-dns precedes clash_mode rules', () => {
+    it('lets only explicit custom DNS rules run between sniff and hijack-dns in input order', async () => {
+        const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Test-Node';
+        const customRules = [
+            { name: 'DIRECT', protocol: ['DNS', 'http', 'dns'], domain: 'dns.example', ip: 'custom-net' },
+            { name: 'REJECT', protocol: 'dns', src_ip_cidr: '192.0.2.1/32', site: 'custom-site' },
+            { name: 'Tunnel', protocol: 'dns' },
+            { name: 'HTTP', protocol: 'http', domain_suffix: 'web.example' },
+            { name: 'SSH', protocol: 'ssh' }
+        ];
+        const config = await new SingboxConfigBuilder(input, [], customRules, null, 'en-US').build();
+        const rules = config.route.rules;
+        expect(rules.slice(0, 9)).toEqual([
+            { action: 'sniff' },
+            { domain: ['dns.example'], protocol: ['dns'], outbound: 'DIRECT' },
+            { rule_set: ['custom-net-ip'], protocol: ['dns'], outbound: 'DIRECT' },
+            { source_ip_cidr: ['192.0.2.1/32'], protocol: ['dns'], action: 'reject' },
+            { rule_set: ['custom-site'], protocol: ['dns'], action: 'reject' },
+            { protocol: ['dns'], outbound: 'Tunnel' },
+            { protocol: 'dns', action: 'hijack-dns' },
+            { clash_mode: 'direct', outbound: 'DIRECT' },
+            expect.objectContaining({ clash_mode: 'global' })
+        ]);
+        expect(rules.slice(9).filter(rule => rule.protocol)).toEqual([
+            { domain: ['dns.example'], protocol: ['http'], outbound: 'DIRECT' },
+            { domain_suffix: ['web.example'], protocol: ['http'], outbound: 'HTTP' },
+            { protocol: ['ssh'], outbound: 'SSH' },
+            { rule_set: ['custom-net-ip'], protocol: ['http'], outbound: 'DIRECT' }
+        ]);
+    });
+
     const vlessUrl = 'vless://12345678-1234-1234-1234-123456789abc@example.com:443?security=tls&sni=example.com#TestVless';
 
     it('hijack-dns sits before any clash_mode rule', async () => {

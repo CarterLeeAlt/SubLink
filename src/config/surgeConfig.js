@@ -52,5 +52,10 @@ export const SURGE_CONFIG = {
 		'hide-crashlytics-request': true,
 		'use-keyword-filter': false,
 		'hide-udp': false
-	}
+	},
+	'host': [
+		'*.home.arpa = server:system',
+		'*.lan = server:system',
+		'*.local = server:system'
+	]
 };

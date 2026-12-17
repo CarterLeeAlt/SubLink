@@ -1,8 +1,15 @@
-import { getDomainRuleBatches } from '../../config/ruleGenerators.js';
+import { getRuleBatches, hasProtocolCondition, toCidr } from '../../config/ruleGenerators.js';
 import { uniqueNames } from './groupBuilder.js';
 import { normalizeGroupName } from './groupNameUtils.js';
 
 const hasNonEmptyString = value => typeof value === 'string' && value.trim() !== '';
+const ruleSetPrefix = /^rule-set:/i;
+const CLASH_DNS_POLICY_FIELDS = ['nameserver-policy', 'proxy-server-nameserver-policy'];
+const CLASH_DNS_FILTER_FIELD = 'fake-ip-filter';
+
+export function isConfigMapping(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 export function isValidClashProxy(proxy) {
     if (!hasNonEmptyString(proxy?.name) || typeof proxy.type !== 'string') return false;
@@ -41,19 +48,207 @@ export function hasUsableClashProvider(provider) {
     }
 }
 
+function getClashProviderDialerEntries(provider) {
+    const nodes = provider?.type === 'inline' && Array.isArray(provider.payload) ? provider.payload : [];
+    return [provider, provider?.override, ...nodes].filter(entry => hasNonEmptyString(entry?.['dialer-proxy']));
+}
+
+export function getClashProviderDialers(provider) {
+    // Mihomo applies provider dialer-proxy first and override dialer-proxy last;
+    // an explicit override string (including "" to clear) replaces outer and per-node dialers.
+    if (typeof provider?.override?.['dialer-proxy'] === 'string') {
+        return hasNonEmptyString(provider.override['dialer-proxy']) ? [provider.override['dialer-proxy']] : [];
+    }
+    if (hasNonEmptyString(provider?.['dialer-proxy'])) return [provider['dialer-proxy']];
+    if (provider?.type !== 'inline' || !Array.isArray(provider.payload)) return [];
+    return uniqueNames(provider.payload.map(node => node?.['dialer-proxy']).filter(hasNonEmptyString));
+}
+
+const MAX_MIHOMO_FILTER_LENGTH = 512;
+const MAX_MIHOMO_FILTER_QUANTIFIERS = 8;
+
+function isSafeRegExpBody(body) {
+    if (body.length > MAX_MIHOMO_FILTER_LENGTH) return false;
+    const frames = [{ hasQuantifier: false, hasAlternation: false }];
+    let inCharClass = false;
+    let quantifiers = 0;
+    let lastToken = 'none'; // 'none' | 'atom' | 'group' | 'quantifier'
+    let lastGroup = null;
+
+    const consumeQuantifier = (repeats) => {
+        if (lastToken === 'quantifier' || lastToken === 'none') return false;
+        if (repeats) {
+            quantifiers += 1;
+            if (quantifiers > MAX_MIHOMO_FILTER_QUANTIFIERS) return false;
+            if (lastToken === 'group' && (lastGroup?.hasQuantifier || lastGroup?.hasAlternation)) return false;
+            frames.at(-1).hasQuantifier = true;
+        }
+        lastToken = 'quantifier';
+        lastGroup = null;
+        return true;
+    };
+
+    for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (ch === '\\') {
+            if (i + 1 >= body.length) return false;
+            const next = body[i + 1];
+            if (!inCharClass && ((next >= '1' && next <= '9') || next === 'k')) return false;
+            i += 1;
+            if (!inCharClass) {
+                lastToken = 'atom';
+                lastGroup = null;
+            }
+            continue;
+        }
+        if (inCharClass) {
+            if (ch === ']') {
+                inCharClass = false;
+                lastToken = 'atom';
+                lastGroup = null;
+            }
+            continue;
+        }
+        if (ch === '[') {
+            inCharClass = true;
+            continue;
+        }
+        if (ch === '(') {
+            if (body[i + 1] === '?') {
+                // Only allow plain non-capturing groups; lookarounds and inline modifiers fall back conservatively.
+                if (body[i + 2] !== ':') return false;
+                i += 2;
+            }
+            frames.push({ hasQuantifier: false, hasAlternation: false });
+            lastToken = 'none';
+            lastGroup = null;
+            continue;
+        }
+        if (ch === ')') {
+            if (frames.length <= 1) return false;
+            const closed = frames.pop();
+            if (closed.hasQuantifier) frames.at(-1).hasQuantifier = true;
+            lastToken = 'group';
+            lastGroup = closed;
+            continue;
+        }
+        if (ch === '|') {
+            frames.at(-1).hasAlternation = true;
+            lastToken = 'none';
+            lastGroup = null;
+            continue;
+        }
+        if (ch === '*' || ch === '+') {
+            if (!consumeQuantifier(true)) return false;
+            if (body[i + 1] === '?') i += 1;
+            continue;
+        }
+        if (ch === '?') {
+            if (!consumeQuantifier(false)) return false;
+            if (body[i + 1] === '?') i += 1;
+            continue;
+        }
+        if (ch === '{') {
+            const match = /^\{(\d+)(?:,(\d*))?\}/.exec(body.slice(i));
+            if (match) {
+                const min = Number(match[1]);
+                const max = match[2] === undefined ? min : (match[2] === '' ? Infinity : Number(match[2]));
+                if (!consumeQuantifier(max > 1)) return false;
+                i += match[0].length - 1;
+                if (body[i + 1] === '?') i += 1;
+                continue;
+            }
+        }
+        lastToken = 'atom';
+        lastGroup = null;
+    }
+    return !inCharClass && frames.length === 1;
+}
+
+function compileMihomoFilterPatterns(raw) {
+    if (!hasNonEmptyString(raw)) return [];
+    return raw.split('`').filter(Boolean).map(pattern => {
+        const flagMatch = /^\(\?([ims]+)\)/.exec(pattern);
+        const flags = flagMatch ? [...new Set(flagMatch[1])].join('') : '';
+        const body = flagMatch ? pattern.slice(flagMatch[0].length) : pattern;
+        if (!isSafeRegExpBody(body)) return null;
+        try {
+            return new RegExp(body, flags);
+        } catch {
+            return null;
+        }
+    });
+}
+
+const MIHOMO_ADAPTER_TYPE_NAMES = {
+    ss: 'shadowsocks',
+    ssr: 'shadowsocksr',
+    'gost-relay': 'gostrelay',
+};
+
+function getMihomoAdapterTypeName(type) {
+    const normalized = String(type ?? '').trim().toLowerCase();
+    return MIHOMO_ADAPTER_TYPE_NAMES[normalized] ?? normalized;
+}
+
+function createMihomoGroupMatcher(group) {
+    const excludedTypes = new Set(hasNonEmptyString(group?.['exclude-type'])
+        ? group['exclude-type'].split('|').map(type => type.trim().toLowerCase()).filter(Boolean)
+        : []);
+    const filters = compileMihomoFilterPatterns(group?.filter);
+    const excludeFilters = compileMihomoFilterPatterns(group?.['exclude-filter']);
+    const hasCriteria = excludedTypes.size > 0 || filters.length > 0 || excludeFilters.length > 0;
+    const matches = proxy => {
+        if (!hasNonEmptyString(proxy?.name)) return false;
+        if (excludedTypes.size > 0 && excludedTypes.has(getMihomoAdapterTypeName(proxy.type))) return false;
+        if (filters.length > 0 && !filters.some(regex => regex === null || regex.test(proxy.name))) return false;
+        if (excludeFilters.length > 0 && excludeFilters.some(regex => regex !== null && regex.test(proxy.name))) return false;
+        return true;
+    };
+    return { hasCriteria, matches };
+}
+
+export function getClashDynamicMemberTargets(group, proxies = [], providerNames = [], providersMap = {}) {
+    const includeProxies = Boolean(group?.['include-all'] || group?.['include-all-proxies']);
+    const includeProviders = Boolean(group?.['include-all'] || group?.['include-all-providers']);
+    if (!includeProxies && !includeProviders) return { proxies: [], providers: [], dialers: [] };
+
+    const matcher = createMihomoGroupMatcher(group);
+    const matchedProxies = includeProxies ? proxies.filter(matcher.matches).map(proxy => proxy.name) : [];
+    const providers = [];
+    const dialers = [];
+
+    if (includeProviders) {
+        for (const name of providerNames) {
+            const provider = providersMap?.[name];
+            if (matcher.hasCriteria && provider?.type === 'inline' && Array.isArray(provider.payload)) {
+                const matchedPayload = provider.payload.filter(matcher.matches);
+                if (matchedPayload.length === 0) continue;
+                dialers.push(...getClashProviderDialers({ ...provider, payload: matchedPayload }));
+            } else {
+                providers.push(name);
+            }
+        }
+    }
+
+    return { proxies: matchedProxies, providers, dialers: uniqueNames(dialers) };
+}
+
+export function rewriteClashProviderDialers(provider, resolveName) {
+    for (const entry of getClashProviderDialerEntries(provider)) {
+        entry['dialer-proxy'] = resolveName(entry['dialer-proxy']);
+    }
+}
+
 export function getRemoteClashOverrides(
     { config, proxies },
-    { currentProviders = {}, protectedProviderNames = new Set(), protectedProxyGroupNames = [] } = {}
+    { protectedProviderNames = new Set(), protectedProxyGroupNames = [] } = {}
 ) {
     const overrides = {};
     const providers = config?.['proxy-providers'] ?? {};
-    const providerEntries = Object.entries(providers);
+    const providerEntries = Object.entries(providers).filter(([name]) => !protectedProviderNames.has(name));
     if (providerEntries.length) {
-        const mergedProviders = { ...currentProviders };
-        for (const [name, provider] of providerEntries) {
-            if (!protectedProviderNames.has(name)) mergedProviders[name] = provider;
-        }
-        overrides['proxy-providers'] = mergedProviders;
+        overrides['proxy-providers'] = Object.fromEntries(providerEntries);
     }
 
     const groups = config?.['proxy-groups'];
@@ -87,14 +282,7 @@ export function getRemoteClashOverrides(
         }
     };
     for (const { node } of proxies) trackDialerProxy(node);
-    for (const [name, provider] of providerEntries) {
-        if (protectedProviderNames.has(name)) continue;
-        trackDialerProxy(provider);
-        trackDialerProxy(provider?.override);
-        if (provider?.type === 'inline' && Array.isArray(provider.payload)) {
-            provider.payload.forEach(trackDialerProxy);
-        }
-    }
+    for (const [, provider] of providerEntries) rewriteClashProviderDialers(provider, trackGroupReference);
     const reachable = new Set();
     while (pending.length) {
         const group = pending.pop();
@@ -108,44 +296,92 @@ export function getRemoteClashOverrides(
     return overrides;
 }
 
-export function pruneClashNameserverPolicy(dns, ruleProviders) {
-    const policy = dns?.['nameserver-policy'];
-    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return;
-
-    const prefix = /^rule-set:/i;
-    dns['nameserver-policy'] = Object.fromEntries(Object.entries(policy).flatMap(([key, nameservers]) => {
-        const matches = key.split(',').map(match => match.trim());
-        if (!matches.some(match => prefix.test(match))) return [[key, nameservers]];
-
-        // Mihomo applies a leading rule-set prefix to all names in the key.
-        const sharedPrefix = prefix.test(matches[0]);
-        const retained = matches.filter(match => {
-            if (!sharedPrefix && !prefix.test(match)) return true;
-            return Object.hasOwn(ruleProviders, match.replace(prefix, ''));
-        });
-        if (retained.length === 0) return [];
-        const filteredKey = sharedPrefix
-            ? `rule-set:${retained.map(match => match.replace(prefix, '')).join(',')}`
-            : retained.join(',');
-        return [[filteredKey, nameservers]];
-    }));
+function parseClashDnsPolicyKey(key) {
+    const parts = key.split(',').map(part => part.trim());
+    // Mihomo applies a leading rule-set prefix to all names in the key.
+    const sharedPrefix = ruleSetPrefix.test(parts[0]);
+    const matches = parts.map(part => {
+        const isRuleSet = sharedPrefix || ruleSetPrefix.test(part);
+        return { isRuleSet, name: isRuleSet ? part.replace(ruleSetPrefix, '').trim() : part };
+    });
+    return { sharedPrefix, matches };
 }
 
-export function emitClashRules(rules = [], translator) {
+function getClashDnsRuleSetNames(key) {
+    return parseClashDnsPolicyKey(key).matches.filter(match => match.isRuleSet).map(match => match.name);
+}
+
+export function getClashDnsRuleSetReferences(dns) {
+    const references = new Map();
+    for (const field of CLASH_DNS_POLICY_FIELDS) {
+        const policy = dns?.[field];
+        if (isConfigMapping(policy)) {
+            references.set(field, new Map(Object.keys(policy)
+                .map(key => [key, getClashDnsRuleSetNames(key)]).filter(([, names]) => names.length > 0)));
+        }
+    }
+    const filter = dns?.[CLASH_DNS_FILTER_FIELD];
+    if (Array.isArray(filter)) {
+        references.set(CLASH_DNS_FILTER_FIELD, new Map(filter
+            .filter(key => typeof key === 'string' && ruleSetPrefix.test(key.trim()))
+            .map(key => [key, getClashDnsRuleSetNames(key)])));
+    }
+    return references;
+}
+
+function mapClashDnsRuleSetKey(key, resolveRuleSet) {
+    const { sharedPrefix, matches } = parseClashDnsPolicyKey(key);
+    if (!matches.some(match => match.isRuleSet)) return key;
+    const parts = matches.flatMap(({ isRuleSet, name }) => {
+        if (!isRuleSet) return [name];
+        const resolved = resolveRuleSet(name);
+        if (resolved === undefined) return [];
+        return [sharedPrefix ? resolved : `rule-set:${resolved}`];
+    });
+    if (parts.length > 0) return `${sharedPrefix ? 'rule-set:' : ''}${parts.join(',')}`;
+}
+
+export function mapClashDnsRuleSets(dns, resolveRuleSet) {
+    const result = { ...dns };
+    const mapKey = (field, key) => mapClashDnsRuleSetKey(key, name => resolveRuleSet(name, key, field));
+    for (const field of CLASH_DNS_POLICY_FIELDS) {
+        const policy = dns[field];
+        if (!isConfigMapping(policy)) continue;
+        result[field] = Object.fromEntries(Object.entries(policy).flatMap(([key, nameservers]) => {
+            const mapped = mapKey(field, key);
+            return mapped === undefined ? [] : [[mapped, nameservers]];
+        }));
+    }
+    const filter = dns[CLASH_DNS_FILTER_FIELD];
+    if (Array.isArray(filter)) {
+        result[CLASH_DNS_FILTER_FIELD] = [...new Set(filter.map(key =>
+            typeof key === 'string' && ruleSetPrefix.test(key.trim()) ? mapKey(CLASH_DNS_FILTER_FIELD, key) : key)
+            .filter(key => key !== undefined))];
+    }
+    return result;
+}
+
+export function pruneClashNameserverPolicy(dns, ruleProviders) {
+    if (!isConfigMapping(dns)) return;
+    Object.assign(dns, mapClashDnsRuleSets(dns, name => Object.hasOwn(ruleProviders, name) ? name : undefined));
+}
+
+export function emitClashRules(rules = [], translator, resolveGroupName = name => name) {
     if (!translator) {
         throw new Error('emitClashRules requires a translator function');
     }
     const results = [];
     const getOutbound = rule => rule.outbound === 'DIRECT' || rule.outbound === 'REJECT'
         ? rule.outbound
-        : translator(`outboundNames.${rule.outbound}`);
+        : resolveGroupName(translator(`outboundNames.${rule.outbound}`));
+    const supportedRules = rules.filter(rule => !hasProtocolCondition(rule));
 
-    rules
+    supportedRules
         .filter(rule => Array.isArray(rule.src_ip_cidr) && rule.src_ip_cidr.length > 0)
         .forEach(rule => {
             rule.src_ip_cidr.forEach(cidr => {
                 if (!cidr) return;
-                results.push(`SRC-IP-CIDR,${cidr},${getOutbound(rule)}`);
+                results.push(`SRC-IP-CIDR,${toCidr(cidr)},${getOutbound(rule)}`);
             });
         });
 
@@ -155,7 +391,8 @@ export function emitClashRules(rules = [], translator) {
         ['domain_keyword', 'DOMAIN-KEYWORD'],
         ['site_rules', 'RULE-SET']
     ];
-    for (const batch of getDomainRuleBatches(rules)) {
+    const batches = getRuleBatches(supportedRules);
+    for (const batch of batches) {
         for (const [field, type] of domainMatchers) {
             batch.filter(rule => Array.isArray(rule[field]) && rule[field][0]).forEach(rule => {
                 rule[field].forEach(value => results.push(`${type},${value},${getOutbound(rule)}`));
@@ -167,22 +404,18 @@ export function emitClashRules(rules = [], translator) {
     // client has to resolve the domain first and that lookup goes to whatever
     // upstream DNS is configured. Names covered by no domain rule would then be
     // resolved locally instead of being handed to the proxy as a hostname.
-    rules
-        .filter(rule => Array.isArray(rule.ip_rules) && rule.ip_rules[0])
-        .forEach(rule => {
-            rule.ip_rules.forEach(ip => {
-                const outbound = getOutbound(rule);
-                results.push(`RULE-SET,${ip}-ip,${outbound},no-resolve`);
-            });
-        });
-
-    rules
-        .filter(rule => Array.isArray(rule.ip_cidr) && rule.ip_cidr.length > 0)
-        .forEach(rule => {
+    for (const batch of batches) {
+        batch.filter(rule => Array.isArray(rule.ip_cidr)).forEach(rule => {
             rule.ip_cidr.forEach(cidr => {
                 results.push(`IP-CIDR,${cidr},${getOutbound(rule)},no-resolve`);
             });
         });
+        batch.filter(rule => Array.isArray(rule.ip_rules) && rule.ip_rules[0]).forEach(rule => {
+            rule.ip_rules.forEach(ip => {
+                results.push(`RULE-SET,${ip}-ip,${getOutbound(rule)},no-resolve`);
+            });
+        });
+    }
 
     return results;
 }
@@ -194,8 +427,13 @@ export function sanitizeClashProxyGroups(config) {
     }
     const validNames = new Set(['DIRECT', 'REJECT', ...(config.proxies ?? []).map(proxy => proxy?.name),
         ...groups.map(group => group?.name)]);
+    const providers = config['proxy-providers'] ?? {};
 
     for (const group of groups) {
+        if (Array.isArray(group?.use)) {
+            group.use = group.use.filter(name => typeof name === 'string' && Object.hasOwn(providers, name));
+            if (group.use.length === 0) delete group.use;
+        }
         if (!Array.isArray(group?.proxies)) continue;
         const members = uniqueNames(group.proxies);
         // If group uses providers, we cannot validate provider node names at build time.

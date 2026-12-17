@@ -4,7 +4,9 @@
  */
 
 import { createTranslator } from '../i18n/index.js';
-import { generateRules } from './ruleGenerators.js';
+import { generateRules, getRuleBatches, hasProtocolCondition, toCidr } from './ruleGenerators.js';
+import { emitSurgeRules } from '../builders/helpers/surgeProtocolUtils.js';
+import { InvalidPayloadError } from '../services/errors.js';
 import { buildCountryNameFilter, COUNTRY_DATA } from '../utils.js';
 import { DIRECT_DEFAULT_RULES } from './rules.js';
 
@@ -18,79 +20,62 @@ function buildCountryGroupRefs(countryGroupNames) {
 	return countryGroupNames.map(name => `[]${name}`).join('`');
 }
 
-/**
- * Generate subconverter external config (INI format)
- * @param {object} options
- * @param {string[]|string} [options.selectedRules] - Selected rule names or preset name
- * @param {string} options.lang - Language for group name translation
- * @param {boolean} options.includeAutoSelect - Whether to include auto select group
- * @param {boolean} options.groupByCountry - Whether to group proxies by country
- * @returns {string} INI format config string
- */
-export function generateSubconverterConfig({ selectedRules, customRules = [], lang = 'zh-CN', includeAutoSelect = false, groupByCountry = false } = {}) {
+function emitClashSubconverterRules(rules, getGroupName, emit) {
+	const supportedRules = rules.filter(rule => !hasProtocolCondition(rule));
+	const add = (rule, line) => emit(rule, getGroupName(rule), line);
+	for (const rule of supportedRules) {
+		rule.src_ip_cidr?.forEach(cidr => {
+			if (cidr) add(rule, `SRC-IP-CIDR,${toCidr(cidr)}`);
+		});
+	}
+
+	const batches = getRuleBatches(supportedRules);
+	const domainMatchers = [
+		['domain', 'DOMAIN'],
+		['domain_suffix', 'DOMAIN-SUFFIX'],
+		['domain_keyword', 'DOMAIN-KEYWORD'],
+		['site_rules', 'GEOSITE']
+	];
+	for (const batch of batches) {
+		for (const [field, type] of domainMatchers) {
+			batch.forEach(rule => {
+				rule[field]?.forEach(value => add(rule, `${type},${value}`));
+			});
+		}
+	}
+
+	for (const batch of batches) {
+		batch.forEach(rule => {
+			rule.ip_cidr?.forEach(cidr => {
+				const type = cidr.includes(':') ? 'IP-CIDR6' : 'IP-CIDR';
+				add(rule, `${type},${cidr},no-resolve`);
+			});
+		});
+		batch.forEach(rule => {
+			rule.ip_rules.forEach(ip => add(rule, `GEOIP,${ip},no-resolve`));
+		});
+	}
+}
+
+export function generateSubconverterConfig({
+	selectedRules, customRules = [], lang = 'zh-CN', includeAutoSelect = false, groupByCountry = false, target = 'clash'
+} = {}) {
+	if (target !== 'clash' && target !== 'surge') {
+		throw new InvalidPayloadError('Invalid target: expected clash or surge');
+	}
 	const t = createTranslator(lang);
 	const rules = generateRules(selectedRules, customRules);
 	const getGroupName = rule => rule.outbound === 'DIRECT' || rule.outbound === 'REJECT'
 		? rule.outbound
 		: t(`outboundNames.${rule.outbound}`);
-
 	const lines = ['[custom]'];
-
-	// --- Ruleset lines ---
-	// Domain-type rules first, then IP-type rules (reduces DNS leaks, same as SurgeConfigBuilder)
-
-	// Source-IP rules first (highest priority, no DNS needed)
-	rules.forEach(rule => {
-		const groupName = getGroupName(rule);
-
-		if (rule.src_ip_cidr) {
-			rule.src_ip_cidr.forEach(cidr => {
-				if (cidr) lines.push(`ruleset=${groupName},[]SRC-IP-CIDR,${cidr}`);
-			});
-		}
-	});
-
-	// First pass: domain-type rules (DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD, GEOSITE)
-	rules.forEach(rule => {
-		const groupName = getGroupName(rule);
-
-		if (rule.domain) {
-			rule.domain.forEach(host => {
-				if (host) lines.push(`ruleset=${groupName},[]DOMAIN,${host}`);
-			});
-		}
-		if (rule.domain_suffix) {
-			rule.domain_suffix.forEach(suffix => {
-				if (suffix) lines.push(`ruleset=${groupName},[]DOMAIN-SUFFIX,${suffix}`);
-			});
-		}
-		if (rule.domain_keyword) {
-			rule.domain_keyword.forEach(keyword => {
-				if (keyword) lines.push(`ruleset=${groupName},[]DOMAIN-KEYWORD,${keyword}`);
-			});
-		}
-		if (rule.site_rules) {
-			rule.site_rules.forEach(site => {
-				if (site) lines.push(`ruleset=${groupName},[]GEOSITE,${site}`);
-			});
-		}
-	});
-
-	// Second pass: IP-type rules (GEOIP, IP-CIDR)
-	rules.forEach(rule => {
-		const groupName = getGroupName(rule);
-
-		if (rule.ip_rules) {
-			rule.ip_rules.forEach(ip => {
-				if (ip) lines.push(`ruleset=${groupName},[]GEOIP,${ip}`);
-			});
-		}
-		if (rule.ip_cidr) {
-			rule.ip_cidr.forEach(cidr => {
-				if (cidr) lines.push(`ruleset=${groupName},[]IP-CIDR,${cidr}`);
-			});
-		}
-	});
+	const emittedRules = new Set();
+	const emit = (rule, groupName, line) => {
+		lines.push(`ruleset=${groupName},[]${line}`);
+		emittedRules.add(rule);
+	};
+	if (target === 'surge') emitSurgeRules(rules, getGroupName, emit, { inline: true });
+	else emitClashSubconverterRules(rules, getGroupName, emit);
 
 	// FINAL rule
 	const fallBackName = t('outboundNames.Fall Back');
@@ -153,6 +138,7 @@ export function generateSubconverterConfig({ selectedRules, customRules = [], la
 	}
 
 	rules.forEach(rule => {
+		if (!emittedRules.has(rule)) return;
 		const groupName = getGroupName(rule);
 		if (processedGroups.has(groupName)) return;
 		processedGroups.add(groupName);

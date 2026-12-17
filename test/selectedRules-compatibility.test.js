@@ -1,19 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { PREDEFINED_RULE_SETS } from '../src/config/index.js';
+import { PREDEFINED_RULE_SETS, UNIFIED_RULES } from '../src/config/index.js';
 import { parseSelectedRules } from '../src/app/createApp.jsx';
-
-/**
- * Test for backward compatibility fix:
- * Ensures selectedRules parameter accepts both preset names and JSON arrays
- */
+import { InvalidPayloadError } from '../src/services/errors.js';
 
 describe('selectedRules backward compatibility', () => {
     it('should accept "minimal" preset name', () => {
         const result = parseSelectedRules('minimal');
-        expect(result).toEqual(PREDEFINED_RULE_SETS.minimal);
-        expect(result).toContain('Location:CN');
-        expect(result).toContain('Private');
-        expect(result).toContain('Non-China');
+        expect(result).toEqual(['Location:CN', 'Non-China']);
     });
 
     it('should accept "balanced" preset name', () => {
@@ -34,27 +27,27 @@ describe('selectedRules backward compatibility', () => {
         expect(result).toEqual(['Google', 'Youtube', 'Github']);
     });
 
-    it.each(['', undefined, null])('leaves absent selection %s for the builder default', (raw) => {
-        expect(parseSelectedRules(raw)).toBeUndefined();
+    it.each(['', undefined, null])('defaults absent selection %s to balanced', (raw) => {
+        expect(parseSelectedRules(raw)).toEqual(PREDEFINED_RULE_SETS.balanced);
     });
 
     it('keeps an explicitly empty selection', () => {
         expect(parseSelectedRules('[]')).toEqual([]);
     });
 
-    it('should fallback to minimal for invalid JSON', () => {
-        const result = parseSelectedRules('invalid-json-{[');
-        expect(result).toEqual(PREDEFINED_RULE_SETS.minimal);
+    it('accepts all current rule names and the historical Private name', () => {
+        const names = [...UNIFIED_RULES.map(rule => rule.name), 'Private'];
+        expect(parseSelectedRules(JSON.stringify(names))).toEqual(names);
     });
 
-    it('should fallback to minimal for unknown preset name', () => {
-        const result = parseSelectedRules('unknown-preset');
-        expect(result).toEqual(PREDEFINED_RULE_SETS.minimal);
+    it('rejects misspelled and unknown names even alongside a valid selection', () => {
+        const selected = '["Google","Gooogle","Unknown"]';
+        expect(() => parseSelectedRules(selected)).toThrow(InvalidPayloadError);
+        expect(() => parseSelectedRules(selected)).toThrow('Invalid selectedRules names: "Gooogle", "Unknown"');
     });
 
-    it('should fallback to minimal if JSON is not an array', () => {
-        const jsonObject = JSON.stringify({ rule: 'value' });
-        const result = parseSelectedRules(jsonObject);
-        expect(result).toEqual(PREDEFINED_RULE_SETS.minimal);
+    it.each(['invalid-json-{[', 'unknown-preset', '{}', 'null', '["Google",1]'])('rejects %s', raw => {
+        expect(() => parseSelectedRules(raw)).toThrow(InvalidPayloadError);
+        expect(() => parseSelectedRules(raw)).toThrow('Valid presets: minimal, balanced, comprehensive');
     });
 });

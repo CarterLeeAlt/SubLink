@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createApp } from '../src/app/createApp.jsx';
 import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
+import { SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL } from '../src/config/ruleUrls.js';
 
 const createTestApp = (overrides = {}) => {
     const runtime = {
@@ -35,12 +36,77 @@ describe('GET /subconverter', () => {
         expect(text).toBe(await (await app.request('http://localhost/subconverter?selectedRules=balanced')).text());
     });
 
+    it('uses the Clash target when target is omitted', async () => {
+        const app = createTestApp();
+        const params = new URLSearchParams({ selectedRules: '[]', customRules: JSON.stringify([
+            { name: 'Skip', protocol: 'http', domain: 'guarded.example', domain_suffix: 'guarded.example',
+                domain_keyword: 'guarded', src_ip_cidr: '10.0.0.1/32', ip_cidr: '10.0.0.2/32', site: 'guard-site', ip: 'guard-net' },
+            { name: 'Keep', protocol: 'http', domain: 'also-guarded.example' },
+            { name: 'Keep', domain: 'ordinary.example' },
+            { name: 'Empty' }
+        ]) });
+        const defaultTarget = await app.request(`/subconverter?${params}`);
+        expect(defaultTarget.status).toBe(200);
+        const text = await defaultTarget.text();
+        expect(text).not.toMatch(/Skip|Empty|guarded|guard-site|guard-net|10\.0\.0\.[12]/);
+        expect(text).toContain('ruleset=Keep,[]DOMAIN,ordinary.example');
+        expect(text).toContain('custom_proxy_group=Keep`');
+        const response = await app.request(`/subconverter?${params}&target=clash`);
+        expect(response.status).toBe(200);
+        expect(await response.text()).toBe(text);
+    });
+
+    it('emits Surge-compatible inline rules with exactly one policy and preserves no-resolve', async () => {
+        const params = new URLSearchParams({ target: 'surge', selectedRules: '[]', customRules: JSON.stringify([
+            { name: 'Plain', src_ip_cidr: '10.0.0.1/32', site: 'plain-site', ip: 'plain-net', ip_cidr: '192.0.2.0/24,2001:db8::/32' },
+            { name: 'Guarded', protocol: 'tls,HTTPS', src_ip_cidr: '10.0.0.2/32', site: 'guard-site', ip: 'guard-net',
+                domain: 'guarded.example', domain_suffix: 'suffix.example', domain_keyword: 'word', ip_cidr: '192.0.2.1/32,2001:db8::1/128' },
+            { name: 'One', protocol: 'QUIC' },
+            { name: 'Either', protocol: 'http,quic' },
+            { name: 'Skip', protocol: 'tcp,ssh', site: 'ignored', ip: 'ignored' },
+            { name: 'App DNS', protocol: 'dns' },
+            { name: 'Plain', protocol: 'ssh', domain: 'ignored.example' }
+        ]) });
+        const response = await createTestApp().request(`/subconverter?${params}`);
+        expect(response.status).toBe(200);
+        const text = await response.text();
+        const site = SURGE_SITE_RULE_SET_BASEURL;
+        const ip = SURGE_IP_RULE_SET_BASEURL;
+        expect(text.split('\n').filter(line => /^ruleset=(Plain|Guarded|One|Either),/.test(line))).toEqual([
+            'ruleset=Plain,[]SRC-IP,10.0.0.1/32',
+            'ruleset=Guarded,[]AND,((SRC-IP,10.0.0.2/32),(PROTOCOL,HTTPS)),Guarded',
+            `ruleset=Plain,[]RULE-SET,${site}plain-site.conf`,
+            'ruleset=Guarded,[]AND,((DOMAIN,guarded.example),(PROTOCOL,HTTPS)),Guarded',
+            'ruleset=Guarded,[]AND,((DOMAIN-SUFFIX,suffix.example),(PROTOCOL,HTTPS)),Guarded',
+            'ruleset=Guarded,[]AND,((DOMAIN-KEYWORD,word),(PROTOCOL,HTTPS)),Guarded',
+            `ruleset=Guarded,[]AND,((RULE-SET,${site}guard-site.conf),(PROTOCOL,HTTPS)),Guarded`,
+            'ruleset=One,[]PROTOCOL,QUIC',
+            'ruleset=Either,[]OR,((PROTOCOL,HTTP),(PROTOCOL,QUIC)),Either',
+            'ruleset=Plain,[]IP-CIDR,192.0.2.0/24,no-resolve',
+            'ruleset=Plain,[]IP-CIDR6,2001:db8::/32,no-resolve',
+            `ruleset=Plain,[]RULE-SET,${ip}plain-net.txt,no-resolve`,
+            'ruleset=Guarded,[]AND,((IP-CIDR,192.0.2.1/32,no-resolve),(PROTOCOL,HTTPS)),Guarded',
+            'ruleset=Guarded,[]AND,((IP-CIDR6,2001:db8::1/128,no-resolve),(PROTOCOL,HTTPS)),Guarded',
+            `ruleset=Guarded,[]AND,((RULE-SET,${ip}guard-net.txt,no-resolve),(PROTOCOL,HTTPS)),Guarded`
+        ]);
+        expect(text).toContain(`ruleset=DIRECT,[]RULE-SET,${site}private.conf`);
+        expect(text).toContain(`ruleset=DIRECT,[]RULE-SET,${ip}private.txt,no-resolve`);
+        expect(text).toContain('custom_proxy_group=One`');
+        expect(text).not.toMatch(/Skip|ignored|App DNS|PROTOCOL,DNS|\[\](?:GEOIP|GEOSITE|SRC-IP-CIDR),/);
+    });
+
+    it.each(['', 'foo'])('rejects the explicitly supplied target %j', async target => {
+        const response = await createTestApp().request(`/subconverter?target=${target}`);
+        expect(response.status).toBe(400);
+        expect(await response.text()).toContain('Invalid target: expected clash or surge');
+    });
+
     it('accepts minimal preset', async () => {
         const app = createTestApp();
         const res = await app.request('http://localhost/subconverter?selectedRules=minimal');
         const text = await res.text();
 
-        // minimal: Location:CN, Private, Non-China
+        // Minimal includes Location:CN and Non-China, alongside the system rules.
         expect(text).toContain('GEOSITE,geolocation-cn');
         expect(text).toContain('GEOIP,private');
         expect(text).toContain('GEOSITE,geolocation-!cn');
@@ -64,7 +130,8 @@ describe('GET /subconverter', () => {
         expect(lines).toContain('ruleset=▶️ 油管视频,[]GEOSITE,youtube');
         expect(lines).toContain('ruleset=🎞️ 流媒体,[]GEOSITE,netflix');
         expect(lines).toContain('ruleset=🎮 游戏平台,[]GEOSITE,steam');
-        expect(lines).toContain('ruleset=✈️ 电报消息,[]GEOIP,telegram');
+        expect(lines).toContain('ruleset=✈️ 电报消息,[]GEOSITE,telegram');
+        expect(lines).toContain('ruleset=✈️ 电报消息,[]GEOIP,telegram,no-resolve');
         expect(lines.some(line => line.endsWith(',[]GEOSITE,bilibili'))).toBe(false);
     });
 
@@ -88,12 +155,25 @@ describe('GET /subconverter', () => {
     it('accepts customRules and emits SRC-IP-CIDR rules', async () => {
         const app = createTestApp();
         const customRules = JSON.stringify([
-            { name: 'LAN', src_ip_cidr: '192.168.1.13/32' }
+            { name: 'LAN', src_ip_cidr: '192.168.1.13,2001:db8::1,192.168.2.0/24' }
         ]);
         const res = await app.request(`http://localhost/subconverter?selectedRules=minimal&customRules=${encodeURIComponent(customRules)}`);
         const text = await res.text();
 
-        expect(text).toContain('ruleset=LAN,[]SRC-IP-CIDR,192.168.1.13/32');
+        expect(text.split('\n').filter(line => line.startsWith('ruleset=LAN,[]SRC-IP-CIDR,'))).toEqual([
+            'ruleset=LAN,[]SRC-IP-CIDR,192.168.1.13/32', 'ruleset=LAN,[]SRC-IP-CIDR,2001:db8::1/128',
+            'ruleset=LAN,[]SRC-IP-CIDR,192.168.2.0/24'
+        ]);
+    });
+
+    it.each([
+        [{ selectedRules: '["Google","Gooogle"]' }, 'Gooogle'],
+        [{ customRules: '[{"name":"LAN","ip_cidr":"192.168.1.13"}]' }, 'rule 1 has invalid ip_cidr'],
+        [{ customRules: '[{"name":"LAN","src_ip_cidr":"2001:db8::1/129"}]' }, 'rule 1 has invalid src_ip_cidr']
+    ])('rejects invalid rules at the endpoint (%j)', async (query, message) => {
+        const response = await createTestApp().request(`/subconverter?${new URLSearchParams(query)}`);
+        expect(response.status).toBe(400);
+        expect(await response.text()).toContain(message);
     });
 
     it('generates proxy groups without Auto Select by default', async () => {
@@ -123,16 +203,17 @@ describe('GET /subconverter', () => {
         expect(text).not.toMatch(/^custom_proxy_group=REJECT`/m);
     });
 
-    it('maps Private and Location:CN to DIRECT', async () => {
+    it('routes private traffic directly and defaults the Location:CN group to DIRECT', async () => {
         const app = createTestApp();
         const rules = JSON.stringify(['Private', 'Location:CN', 'Google']);
         const res = await app.request(`http://localhost/subconverter?selectedRules=${encodeURIComponent(rules)}`);
         const text = await res.text();
 
-        // Private group should have DIRECT as first option
-        expect(text).toMatch(/custom_proxy_group=.*私有网络.*select.*\[]DIRECT/);
-        // Location:CN group should have DIRECT as first option
-        expect(text).toMatch(/custom_proxy_group=.*国内服务.*select.*\[]DIRECT/);
+        expect(text.split('\n')).toEqual(expect.arrayContaining([
+            'ruleset=DIRECT,[]GEOSITE,private', 'ruleset=DIRECT,[]GEOIP,private,no-resolve',
+            'custom_proxy_group=🏠 国内服务`select`[]DIRECT`[]🚀 节点选择'
+        ]));
+        expect(text).not.toMatch(/^custom_proxy_group=.*(?:私有网络|Private)/m);
     });
 
     it('maps other rules to Node Select', async () => {
@@ -322,7 +403,7 @@ describe('GET /subconverter', () => {
             const res = await app.request(`http://localhost/subconverter?selectedRules=${encodeURIComponent(obj)}`);
             expect(res.status).toBe(400);
             const text = await res.text();
-            expect(text).toContain('must be a preset name');
+            expect(text).toContain('JSON array of strings');
         });
 
     });

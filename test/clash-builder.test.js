@@ -86,27 +86,27 @@ proxies:
     });
   });
 
-  it('should default Private and Location:CN groups to DIRECT', async () => {
+  it('defaults the Education and Location:CN groups to DIRECT', async () => {
     const input = `
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#HK-Node-1
 ss://YWVzLTEyOC1nY206dGVzdA@example.com:444#US-Node-1
     `;
 
-    const builder = new ClashConfigBuilder(input, 'minimal', [], null, 'zh-CN', 'test-agent');
+    const builder = new ClashConfigBuilder(input, ['Education', 'Location:CN'], [], null, 'zh-CN', 'test-agent');
     const yamlText = await builder.build();
     const built = yaml.load(yamlText);
 
-    const privateName = t('outboundNames.Private');
+    const educationName = t('outboundNames.Education');
     const cnName = t('outboundNames.Location:CN');
 
-    const privateGroup = (built['proxy-groups'] || []).find(g => g && g.name === privateName);
+    const educationGroup = (built['proxy-groups'] || []).find(g => g && g.name === educationName);
     const cnGroup = (built['proxy-groups'] || []).find(g => g && g.name === cnName);
 
-    expect(privateGroup).toBeDefined();
+    expect(educationGroup).toBeDefined();
     expect(cnGroup).toBeDefined();
 
     // DIRECT should be the first option (default selected)
-    expect(privateGroup.proxies[0]).toBe('DIRECT');
+    expect(educationGroup.proxies[0]).toBe('DIRECT');
     expect(cnGroup.proxies[0]).toBe('DIRECT');
 
     // Other groups should NOT default to DIRECT

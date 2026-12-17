@@ -9,6 +9,7 @@ import { createTranslator } from '../src/i18n/index.js';
 import { parseSurgeProxyGroupLine } from '../src/parsers/subscription/subscriptionContentParser.js';
 import { InvalidConfigError } from '../src/services/errors.js';
 import { convertSurgeIniToJson } from '../src/utils/surgeConfigParser.js';
+import { generateClashRuleSets } from '../src/config/index.js';
 
 const uuid = '11111111-2222-4333-8444-555555555555';
 const password = 'fixture';
@@ -37,8 +38,10 @@ function stubSubscriptions(responses) {
     return Object.keys(responses).join('\n');
 }
 
-async function build(client, input, { groupByCountry = false, version = '1.14', includeAutoSelect = false, customRules = [] } = {}) {
-    const args = [input, 'minimal', customRules, null, 'en-US', 'test', groupByCountry];
+async function build(client, input, {
+    groupByCountry = false, version = '1.14', includeAutoSelect = false, customRules = [], baseConfig = null, selectedRules = 'minimal'
+} = {}) {
+    const args = [input, selectedRules, customRules, baseConfig, 'en-US', 'test', groupByCountry];
     if (client === 'clash') {
         const text = await new ClashConfigBuilder(...args, false, undefined, undefined, includeAutoSelect).build();
         const config = yaml.load(text);
@@ -578,6 +581,481 @@ Selector = select, Membership`;
         expect(addProxyWithDedup(nodes, { name: 'Alias', server: 'second.example' }, { isSame }))
             .toEqual({ action: 'deduped', originalName: 'Alias', finalName: 'Entry 2' });
         expect(uniqueNames(['Entry', 'Entry ', ' ', null, 'Entry '])).toEqual(['Entry', 'Entry ']);
+    });
+});
+
+describe('Clash base configuration and generated selectors', () => {
+    const nodeName = translator('outboundNames.Node Select');
+    const autoName = translator('outboundNames.Auto Select');
+    const manualName = translator('outboundNames.Manual Switch');
+    const fallbackName = translator('outboundNames.Fall Back');
+    const baseProvider = { type: 'file', path: './base.yaml' };
+    const entry = clashSS('JP Entry', 'entry.example');
+
+    function expectAcyclic({ config, groups, proxies = [] }) {
+        const providerKey = name => `\0${name}`;
+        const providersMap = config['proxy-providers'] ?? {};
+        const providerNames = Object.keys(providersMap);
+        const compilePatterns = raw => String(raw ?? '').split('`').filter(Boolean).map(pattern => {
+            const flagMatch = /^\(\?([ims]+)\)/.exec(pattern);
+            const flags = flagMatch ? [...new Set(flagMatch[1])].join('') : '';
+            const body = flagMatch ? pattern.slice(flagMatch[0].length) : pattern;
+            return new RegExp(body, flags);
+        });
+        const effectiveProviderDialers = provider => {
+            if (typeof provider?.override?.['dialer-proxy'] === 'string') {
+                return provider.override['dialer-proxy'].trim() ? [provider.override['dialer-proxy']] : [];
+            }
+            if (provider?.['dialer-proxy']) return [provider['dialer-proxy']];
+            return (provider?.payload ?? []).map(node => node?.['dialer-proxy']).filter(Boolean);
+        };
+        const matchesGroup = (group, proxy) => {
+            const excludedTypes = new Set((group['exclude-type'] ?? '').split('|').map(t => t.trim().toLowerCase()).filter(Boolean));
+            const typeAlias = { ss: 'shadowsocks', ssr: 'shadowsocksr', 'gost-relay': 'gostrelay' };
+            const adapterType = typeAlias[proxy.type?.toLowerCase()] ?? proxy.type?.toLowerCase();
+            if (excludedTypes.has(adapterType)) return false;
+            const filters = compilePatterns(group.filter);
+            if (filters.length > 0 && !filters.some(regex => regex.test(proxy.name))) return false;
+            const excludeFilters = compilePatterns(group['exclude-filter']);
+            if (excludeFilters.length > 0 && excludeFilters.some(regex => regex.test(proxy.name))) return false;
+            return true;
+        };
+        const dynamicMembers = group => {
+            const targets = [];
+            const hasCriteria = Boolean(group.filter || group['exclude-filter'] || group['exclude-type']);
+            if (group['include-all'] || group['include-all-providers']) {
+                for (const name of providerNames) {
+                    const provider = providersMap[name];
+                    if (hasCriteria && provider?.type === 'inline' && Array.isArray(provider.payload)) {
+                        const matched = provider.payload.filter(node => matchesGroup(group, node));
+                        if (matched.length > 0) targets.push(...effectiveProviderDialers({ ...provider, payload: matched }));
+                    } else {
+                        targets.push(providerKey(name));
+                    }
+                }
+            }
+            if (group['include-all'] || group['include-all-proxies']) {
+                for (const proxy of proxies) {
+                    if (matchesGroup(group, proxy)) targets.push(proxy.name);
+                }
+            }
+            return targets;
+        };
+        const edges = new Map([
+            ...groups.map(group => [group.name, [...(group.proxies ?? []), ...(group.use ?? []).map(providerKey), ...dynamicMembers(group)]]),
+            ...proxies.map(proxy => [proxy.name, [proxy['dialer-proxy']].filter(Boolean)]),
+            ...Object.entries(providersMap).map(([name, provider]) => [providerKey(name), effectiveProviderDialers(provider)])
+        ]);
+        const checked = new Set();
+        const check = (name, ancestors) => {
+            expect(ancestors.has(name), [...ancestors, name].join(' -> ')).toBe(false);
+            if (checked.has(name)) return;
+            const next = new Set([...ancestors, name]);
+            for (const target of edges.get(name) ?? []) check(target, next);
+            checked.add(name);
+        };
+        for (const name of edges.keys()) check(name, new Set());
+    }
+
+    it.each([false, true])('filters loops through Fall Back with country grouping=%s', async groupByCountry => {
+        const input = yaml.dump({ proxies: [entry, clashSS('JP Exit', 'exit.example', fallbackName)] });
+        const result = await build('clash', input, { groupByCountry, includeAutoSelect: true });
+        expectChain(result, 'JP Exit', fallbackName);
+        for (const name of [nodeName, autoName, ...(groupByCountry ? [manualName, '🇯🇵 Japan'] : [])]) {
+            expect(result.groups.find(group => group.name === name).proxies).not.toContain('JP Exit');
+        }
+        expect(result.groups.find(group => group.name === fallbackName).proxies).toContain(nodeName);
+        expectAcyclic(result);
+    });
+
+    it('filters system group references that would loop through a saved group', async () => {
+        const preset = translator('outboundNames.Github');
+        const baseConfig = { 'proxy-groups': [clashGroup(nodeName, 'Transit'), clashGroup('Transit', preset, 'Work', fallbackName)] };
+        const result = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig, selectedRules: ['Github'], customRules: [{ name: 'Work', domain: ['work.example'] }]
+        });
+        expectMembers(result, nodeName, ['Transit']);
+        for (const name of [preset, 'Work', fallbackName]) {
+            expectMembers(result, name, [entry.name, 'DIRECT', 'REJECT']);
+        }
+        expectAcyclic(result);
+    });
+
+    it.each(['provider', 'override', 'payload'])('filters generated and imported use edges through a %s dialer', async location => {
+        const provider = location === 'provider' ? { ...baseProvider, 'dialer-proxy': 'Entry Group' }
+            : location === 'override' ? { ...baseProvider, override: { 'dialer-proxy': 'Entry Group' } }
+                : { type: 'inline', payload: [clashSS('Provider Node', 'provider.example', 'Entry Group')] };
+        const input = yaml.dump({ proxies: [entry], 'proxy-providers': { cyclic: provider, safe: baseProvider },
+            'proxy-groups': [{ ...clashGroup('Entry Group', nodeName), use: ['cyclic'] }] });
+        const result = await build('clash', input, { groupByCountry: true, includeAutoSelect: true });
+        expect(result.groups.find(group => group.name === 'Entry Group')).toEqual(clashGroup('Entry Group', nodeName));
+        expect(result.groups.find(group => group.name === nodeName).use).toEqual(['safe']);
+        expectAcyclic(result);
+    });
+
+    it.each(['override', 'override-empty', 'provider'])('honors %s dialer-proxy precedence over stale inline payload dialers', async level => {
+        const provider = {
+            type: 'inline',
+            ...(level === 'provider'
+                ? { 'dialer-proxy': 'DIRECT' }
+                : level === 'override-empty'
+                    ? { 'dialer-proxy': nodeName, override: { 'dialer-proxy': '' } }
+                    : { 'dialer-proxy': nodeName, override: { 'dialer-proxy': 'DIRECT' } }),
+            payload: [clashSS('Provider Node', 'provider.example', nodeName)]
+        };
+        const input = yaml.dump({ proxies: [entry], 'proxy-providers': { overridden: provider } });
+        const result = await build('clash', input);
+        expect(result.groups.find(group => group.name === nodeName).use).toEqual(['overridden']);
+        expectAcyclic(result);
+    });
+
+    it('keeps exact proxy names isolated from whitespace-normalized group names in cycle checks', async () => {
+        const nbspProxy = clashSS('Entry\u00a0Group', 'nbsp.example');
+        const safeInput = yaml.dump({
+            proxies: [entry, nbspProxy],
+            'proxy-providers': { chained: { ...baseProvider, 'dialer-proxy': nbspProxy.name } },
+            'proxy-groups': [{ name: 'Entry Group', type: 'select', use: ['chained'] }]
+        });
+        const safe = await build('clash', safeInput);
+        expect(safe.groups.find(group => group.name === 'Entry Group').use).toEqual(['chained']);
+        expect(safe.groups.find(group => group.name === nodeName).use).toEqual(['chained']);
+        expectAcyclic(safe);
+
+        const cyclicInput = yaml.dump({
+            proxies: [entry, clashSS(nbspProxy.name, 'nbsp.example', 'Entry Group')],
+            'proxy-providers': { chained: { ...baseProvider, 'dialer-proxy': nbspProxy.name } },
+            'proxy-groups': [{ ...clashGroup('Entry Group', entry.name), use: ['chained'] }]
+        });
+        const cyclic = await build('clash', cyclicInput);
+        expect(cyclic.groups.find(group => group.name === 'Entry Group')).toEqual(clashGroup('Entry Group', entry.name));
+        expectAcyclic(cyclic);
+    });
+
+    it('includes dynamic Mihomo group targets when detecting provider dialer cycles', async () => {
+        const relay = clashSS('Relay', 'relay.example', nodeName);
+        const cyclicInput = yaml.dump({
+            proxies: [entry, relay],
+            'proxy-providers': { viaDynamic: { ...baseProvider, 'dialer-proxy': 'Dynamic Entry' }, safe: baseProvider },
+            'proxy-groups': [{ name: 'Dynamic Entry', type: 'select', 'include-all-proxies': true, filter: '^Relay$' }]
+        });
+        const cyclic = await build('clash', cyclicInput);
+        expect(cyclic.groups.find(group => group.name === nodeName).use).toEqual(['safe']);
+        expectAcyclic(cyclic);
+
+        const excludedInput = yaml.dump({
+            proxies: [entry, relay],
+            'proxy-providers': { viaDynamic: { ...baseProvider, 'dialer-proxy': 'Dynamic Entry' } },
+            'proxy-groups': [{ name: 'Dynamic Entry', type: 'select', 'include-all-proxies': true, 'exclude-type': 'Shadowsocks' }]
+        });
+        const excluded = await build('clash', excludedInput);
+        expect(excluded.groups.find(group => group.name === nodeName).use).toEqual(['viaDynamic']);
+        expectAcyclic(excluded);
+    });
+
+    it('registers imported dynamic group dependencies before filtering system selector proxies without country grouping', async () => {
+        const relay = clashSS('Relay', 'relay.example', nodeName);
+        const exit = clashSS('Exit', 'exit.example', 'Dynamic');
+        const input = yaml.dump({
+            proxies: [entry, relay, exit],
+            'proxy-groups': [{ name: 'Dynamic', type: 'select', 'include-all-proxies': true, filter: '^Relay$' }]
+        });
+        const result = await build('clash', input, { groupByCountry: false });
+        expect(result.groups.find(group => group.name === nodeName).proxies).not.toContain('Exit');
+        expect(result.groups.find(group => group.name === nodeName).proxies).toContain(entry.name);
+        expectAcyclic(result);
+    });
+
+    it('rejects an unbreakable cycle formed between an include-all-providers base group and an imported dialer provider', async () => {
+        const baseConfig = {
+            'proxy-groups': [{ name: 'Entry', type: 'select', 'include-all-providers': true }]
+        };
+        const input = yaml.dump({
+            proxies: [entry],
+            'proxy-providers': {
+                chain: { type: 'inline', 'dialer-proxy': 'Entry', payload: [clashSS('Chain Node', 'chain.example')] }
+            },
+            'proxy-groups': [clashGroup('Entry', entry.name)]
+        });
+        await expect(build('clash', input, { baseConfig })).rejects.toThrow(InvalidConfigError);
+        await expect(build('clash', input, { baseConfig })).rejects.toThrow(/circular dialer-proxy dependency/);
+    });
+
+    it('replaces stale dynamic edges on same-name merge and supports multi-flag and safe regex filters', async () => {
+        const relay = clashSS('Relay', 'relay.example', nodeName);
+        const safe = clashSS('Safe', 'safe.example');
+        const baseConfig = {
+            'proxy-groups': [{ name: 'Dynamic', type: 'select', 'include-all-proxies': true, filter: '^Relay$' }]
+        };
+        const narrowed = await build('clash', yaml.dump({
+            proxies: [safe, relay],
+            'proxy-providers': { viaDynamic: { ...baseProvider, 'dialer-proxy': 'Dynamic' } },
+            'proxy-groups': [{ name: 'Dynamic', type: 'select', filter: '(?m)^Safe$', 'exclude-filter': '(?m)^Relay$' }]
+        }), { baseConfig });
+        expect(narrowed.groups.find(group => group.name === nodeName).use).toEqual(['viaDynamic']);
+        expectAcyclic(narrowed);
+
+        const disabled = await build('clash', yaml.dump({
+            proxies: [safe, relay],
+            'proxy-providers': { viaDynamic: { ...baseProvider, 'dialer-proxy': 'Dynamic' } },
+            'proxy-groups': [{ name: 'Dynamic', type: 'select', 'include-all-proxies': false, proxies: ['Safe'] }]
+        }), { baseConfig });
+        expect(disabled.groups.find(group => group.name === nodeName).use).toEqual(['viaDynamic']);
+        expectAcyclic(disabled);
+
+        const redosInput = yaml.dump({
+            proxies: [clashSS(`${'a'.repeat(32)}!`, 'slow.example', nodeName), safe],
+            'proxy-providers': { viaSlow: { ...baseProvider, 'dialer-proxy': 'SlowDynamic' }, other: baseProvider },
+            'proxy-groups': [{ name: 'SlowDynamic', type: 'select', 'include-all-proxies': true, filter: '(a+)+$' }]
+        });
+        const redosResult = await build('clash', redosInput);
+        expect(redosResult.groups.find(group => group.name === nodeName).use).toEqual(['other']);
+    });
+
+    it('evaluates inline provider payload filters for dynamic groups and binds dynamic proxies directly to proxy vertices', async () => {
+        const inlineFiltered = await build('clash', yaml.dump({
+            proxies: [entry],
+            'proxy-providers': {
+                mixed: {
+                    type: 'inline',
+                    payload: [
+                        clashSS('Allowed', 'allowed.example'),
+                        clashSS('Blocked', 'blocked.example', 'DynamicProviders')
+                    ]
+                }
+            },
+            'proxy-groups': [{ name: 'DynamicProviders', type: 'select', 'include-all-providers': true, filter: '^Allowed$' }]
+        }));
+        expect(inlineFiltered.groups.find(group => group.name === nodeName).use).toEqual(['mixed']);
+        expectAcyclic(inlineFiltered);
+
+        const nbspRelay = clashSS('Entry\u00a0Group', 'nbsp.example', nodeName);
+        const baseConfig = { 'proxy-groups': [clashGroup('Entry Group', entry.name)] };
+        const dynamicShadow = await build('clash', yaml.dump({
+            proxies: [entry, nbspRelay],
+            'proxy-providers': { viaDynamic: { ...baseProvider, 'dialer-proxy': 'Dynamic' }, safe: baseProvider },
+            'proxy-groups': [
+                clashGroup('Entry\u00a0Group', entry.name),
+                { name: 'Dynamic', type: 'select', 'include-all-proxies': true, filter: '^Entry\u00a0Group$' }
+            ]
+        }), { baseConfig });
+        expect(dynamicShadow.groups.find(group => group.name === nodeName).use).toEqual(['safe']);
+        expectAcyclic(dynamicShadow);
+    });
+
+    it('uses DIRECT when a provider-only system group would loop through a saved provider group', async () => {
+        const baseConfig = {
+            'proxy-groups': [{ name: 'Saved Entry', type: 'select', use: ['entry-provider'] }],
+            'proxy-providers': {
+                'entry-provider': { ...baseProvider, 'dialer-proxy': nodeName },
+                'exit-provider': { ...baseProvider, 'dialer-proxy': 'Saved Entry' }
+            }
+        };
+        const result = await build('clash', '', { baseConfig });
+        expectMembers(result, nodeName, ['DIRECT']);
+        expect(result.groups.find(group => group.name === nodeName)).not.toHaveProperty('use');
+        expectAcyclic(result);
+    });
+
+    it('keeps an enabled Auto Select and Manual Switch valid when every node dials through Fall Back', async () => {
+        const input = yaml.dump({ proxies: [clashSS('JP Exit', 'exit.example', fallbackName)] });
+        const result = await build('clash', input, { groupByCountry: true, includeAutoSelect: true });
+        for (const name of [autoName, manualName, '🇯🇵 Japan']) expectMembers(result, name, ['DIRECT']);
+        expectAcyclic(result);
+    });
+
+    it.each([
+        [['9.9.9.9'], ['1.1.1.1', '1.1.1.1'], ['1.1.1.1'], []],
+        [['9.9.9.9'], [], ['9.9.9.9'], []],
+        [undefined, [], undefined, ['8.8.8.8']]
+    ])('clears fallback only when the merged nameserver is nonempty (%j + %j)', async (existing, incoming, nameserver, fallback) => {
+        const baseConfig = { dns: { nameserver: existing, fallback: ['8.8.8.8'] } };
+        const input = yaml.dump({ proxies: [entry], dns: { nameserver: incoming, fallback: [] } });
+        const { config } = await build('clash', input, { baseConfig });
+        expect(config.dns.nameserver).toEqual(nameserver);
+        expect(config.dns.fallback).toEqual(fallback);
+    });
+
+    it('preserves a base DNS rule provider and renames only a conflicting generated name', async () => {
+        const github = { type: 'file', path: './github-local.yaml', behavior: 'domain' };
+        const { site_rule_providers: { gitlab } } = generateClashRuleSets(['Github'], []);
+        const baseConfig = {
+            'rule-providers': { github, gitlab: Object.fromEntries(Object.entries(gitlab).reverse()), local: baseProvider, unused: baseProvider },
+            dns: {
+                'nameserver-policy': { 'rule-set:github,local,gitlab': '9.9.9.9', '+.local.test,rule-set:github': 'system' },
+                'proxy-server-nameserver-policy': { 'rule-set:github,unknown': '1.0.0.1', '+.bootstrap.test': 'system' },
+                'fake-ip-filter': ['rule-set:github,local,missing', 'rule-set:unknown', '+.base.test']
+            }
+        };
+        const input = yaml.dump({ proxies: [entry], dns: { 'nameserver-policy': { 'rule-set:github-dns': '1.1.1.1' } } });
+        const { config } = await build('clash', input, { baseConfig, selectedRules: ['Github'] });
+        const providers = config['rule-providers'];
+        expect(providers).toMatchObject({ 'github-dns-2': github, local: baseProvider, gitlab });
+        expect(providers.github).not.toEqual(github);
+        expect(providers).not.toHaveProperty('gitlab-dns');
+        expect(providers).not.toHaveProperty('unused');
+        expect(config.dns['nameserver-policy']).toEqual({
+            'rule-set:github-dns-2,local,gitlab': '9.9.9.9', '+.local.test,rule-set:github-dns-2': 'system'
+        });
+        expect(config.dns['proxy-server-nameserver-policy']).toEqual({ 'rule-set:github-dns-2': '1.0.0.1', '+.bootstrap.test': 'system' });
+        expect(config.dns['fake-ip-filter']).toEqual(['rule-set:github-dns-2,local', '+.base.test']);
+        expect(config.rules).toContain(`RULE-SET,github,${translator('outboundNames.Github')}`);
+    });
+
+    it('isolates the cache path of a renamed HTTP base DNS rule provider', async () => {
+        const customGithub = {
+            type: 'http',
+            behavior: 'domain',
+            format: 'mrs',
+            url: 'https://custom.example/github.mrs',
+            path: './ruleset/github.mrs',
+            interval: 86400
+        };
+        const baseConfig = {
+            'rule-providers': { github: customGithub },
+            dns: { 'fake-ip-filter': ['rule-set:github'] }
+        };
+        const { config } = await build('clash', yaml.dump({ proxies: [entry] }), { baseConfig, selectedRules: ['Github'] });
+        expect(config['rule-providers'].github.path).toBe('./ruleset/github.mrs');
+        expect(config['rule-providers']['github-dns']).toEqual({ ...customGithub, path: './ruleset/github-dns.mrs' });
+        expect(config.dns['fake-ip-filter']).toEqual(['rule-set:github-dns']);
+
+        const dotSegmentAndColonBase = {
+            'rule-providers': {
+                'DNS: Private': { ...customGithub, path: './ruleset/./github.mrs' }
+            },
+            dns: { 'fake-ip-filter': ['rule-set:DNS: Private'] }
+        };
+        const { config: isolated } = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: dotSegmentAndColonBase, selectedRules: ['Github']
+        });
+        expect(isolated['rule-providers'].github.path).toBe('./ruleset/github.mrs');
+        expect(isolated['rule-providers']['DNS: Private'].path).toBe('./ruleset/DNS_ Private.mrs');
+        expect(isolated['rule-providers']['DNS: Private'].path).not.toContain(':');
+    });
+
+    it('drops only pasted DNS matchers referring to blocked rule providers', async () => {
+        const baseConfig = { 'rule-providers': { local: baseProvider }, dns: {
+            'nameserver-policy': { 'rule-set:local': 'system' }, 'fake-ip-filter': ['rule-set:local']
+        } };
+        const input = yaml.dump({ proxies: [entry], 'rule-providers': { github: baseProvider, local: baseProvider },
+            dns: { 'nameserver-policy': { 'rule-set:github': '1.1.1.1', 'rule-set:local': '1.1.1.1',
+                'rule-set:github,gitlab': '9.9.9.9', '+.example.test,rule-set:github': '9.9.9.9' },
+                'proxy-server-nameserver-policy': { 'rule-set:github,gitlab': '4.4.4.4', 'rule-set:local': '8.8.8.8' },
+                'fake-ip-filter': ['rule-set:github', 'rule-set:local,gitlab,unknown', '+.incoming.test'] } });
+        const { config } = await build('clash', input, { baseConfig, selectedRules: ['Github'] });
+        expect(config['rule-providers'].github).not.toEqual(baseProvider);
+        expect(config.dns['nameserver-policy']).toEqual({
+            'rule-set:local': 'system', 'rule-set:gitlab': '9.9.9.9', '+.example.test': '9.9.9.9'
+        });
+        expect(config.dns['proxy-server-nameserver-policy']).toEqual({ 'rule-set:gitlab': '4.4.4.4' });
+        expect(config.dns['fake-ip-filter']).toEqual(['rule-set:local', 'rule-set:gitlab', '+.incoming.test']);
+    });
+
+    it('does not rename DNS keys replaced by a subscription or newly appended to the base filter', async () => {
+        const baseConfig = { 'rule-providers': { github: baseProvider }, dns: {
+            'nameserver-policy': { 'rule-set:github': 'system' },
+            'proxy-server-nameserver-policy': { 'rule-set:github': 'system' },
+            'fake-ip-filter': ['rule-set:github']
+        } };
+        const dns = {
+            'nameserver-policy': { 'rule-set:github': '1.1.1.1' },
+            'proxy-server-nameserver-policy': { 'rule-set:github': '1.0.0.1' },
+            'fake-ip-filter': ['rule-set:github,gitlab']
+        };
+        const input = yaml.dump({ proxies: [entry], dns });
+        const { config } = await build('clash', input, { baseConfig, selectedRules: ['Github'] });
+        expect(config['rule-providers']['github-dns']).toEqual(baseProvider);
+        expect(config.dns).toEqual({ ...dns, 'fake-ip-filter': ['rule-set:github-dns', 'rule-set:github,gitlab'] });
+    });
+
+    it('merges pasted providers, rewrites their same-source dialers, and sanitizes use', async () => {
+        const baseConfig = { 'proxy-providers': { base: baseProvider, shared: { ...baseProvider, 'dialer-proxy': 'Alias' } },
+            proxies: [clashSS('Alias', 'base.example')],
+            'proxy-groups': [{ name: 'Saved', type: 'select', use: ['missing', 'base'], proxies: ['Provider Node'] },
+                { ...clashGroup('Static', 'JP Entry', 'Missing Node'), use: ['missing'] }] };
+        const provider = { type: 'inline', 'dialer-proxy': 'Alias', override: { 'dialer-proxy': 'Alias' },
+            payload: [clashSS('Provider Node', 'provider.example', 'Alias')] };
+        const input = yaml.dump({ proxies: [entry, clashSS('Alias', entry.server)], 'proxy-providers': { shared: provider, imported: provider } });
+        const { config, groups } = await build('clash', input, { baseConfig });
+        expect(config['proxy-providers']).toEqual({ ...baseConfig['proxy-providers'], imported: {
+            ...provider, 'dialer-proxy': entry.name, override: { 'dialer-proxy': entry.name },
+            payload: [clashSS('Provider Node', 'provider.example', entry.name)]
+        } });
+        expect(groups.find(group => group.name === 'Saved')).toMatchObject({ use: ['base'], proxies: ['Provider Node'] });
+        expect(groups.find(group => group.name === 'Static')).toEqual(clashGroup('Static', 'JP Entry'));
+    });
+
+    it('keeps remote provider rewrites bound to their own subscription across merges', async () => {
+        const firstProvider = { type: 'file', path: './first.yaml', override: { 'dialer-proxy': 'Alias' } };
+        const secondProvider = { type: 'file', path: './second.yaml', override: { 'dialer-proxy': 'Alias' } };
+        const input = stubSubscriptions({
+            'https://first.example/config': yaml.dump({ proxies: [entry, clashSS('Alias', entry.server)],
+                'proxy-providers': { first: firstProvider } }),
+            'https://second.example/config': yaml.dump({ proxies: [clashSS('Alias', 'second.example')],
+                'proxy-providers': { second: secondProvider } })
+        });
+        const { config } = await build('clash', input);
+        expect(config['proxy-providers']).toEqual({ first: { ...firstProvider, override: { 'dialer-proxy': entry.name } }, second: secondProvider });
+    });
+
+    it.each(['saved', 'pasted'])('rejects a %s group left empty by dangling use entries', async source => {
+        const groups = { 'proxy-groups': [{ name: 'Missing Provider', type: 'select', use: ['missing'] }] };
+        const input = yaml.dump({ proxies: [entry], ...(source === 'pasted' ? groups : {}) });
+        await expect(build('clash', input, { baseConfig: source === 'saved' ? groups : null })).rejects.toThrow(InvalidConfigError);
+        await expect(build('clash', input, { baseConfig: source === 'saved' ? groups : null })).rejects.toThrow(/"Missing Provider".*requires/);
+    });
+
+    it('uses exact saved group names for MATCH, rule targets, and system member references', async () => {
+        const exactFallback = fallbackName.replace(' ', '\u00a0');
+        const exactAuto = autoName.replace(' ', '\u00a0');
+        const exactManual = manualName.replace(' ', '\u00a0');
+        const exactCountry = '🇯🇵\u00a0Japan';
+        const baseConfig = { 'proxy-groups': [clashGroup(exactFallback, nodeName),
+            ...[exactAuto, exactManual, exactCountry].map(name => clashGroup(name, 'REJECT'))] };
+        const result = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig, groupByCountry: true, includeAutoSelect: true, customRules: [{ name: 'Fall Back', domain: ['target.example'] }]
+        });
+        expect(result.config.rules).toContain(`DOMAIN,target.example,${exactFallback}`);
+        expect(result.config.rules.at(-1)).toBe(`MATCH,${exactFallback}`);
+        expectMembers(result, nodeName, [exactAuto, exactManual, exactCountry, 'DIRECT', 'REJECT']);
+        expect(result.groups.some(group => group.name === fallbackName)).toBe(false);
+    });
+
+    it('rewrites imported members to the exact names of saved and imported groups', async () => {
+        const savedName = nodeName.replace(' ', '\u00a0');
+        const importedName = 'Imported\u00a0Entry';
+        const baseConfig = { 'proxy-groups': [clashGroup(savedName, 'DIRECT')] };
+        const input = yaml.dump({ proxies: [entry], 'proxy-groups': [
+            clashGroup('Imported Exit', 'Imported Entry', nodeName), clashGroup(importedName, nodeName)
+        ] });
+        const result = await build('clash', input, { baseConfig });
+        expectMembers(result, importedName, [savedName]);
+        expectMembers(result, 'Imported Exit', [importedName, savedName]);
+        expectAcyclic(result);
+    });
+
+    it.each([
+        ['load-balance', { strategy: 'consistent-hashing', timeout: 1500, 'max-failed-times': 2 }],
+        ['url-test', { url: 'https://health.example/check', interval: 37, lazy: false, tolerance: 50, 'expected-status': 204 }],
+        ['select', {}]
+    ])('merges a same-name %s group and its applicable probe options', async (type, settings) => {
+        const priorSettings = { url: 'https://old.example/check', interval: 300, lazy: true, tolerance: 20 };
+        const baseConfig = { 'proxy-groups': [{ name: autoName, type: 'url-test', proxies: ['REJECT'], ...priorSettings }] };
+        const input = yaml.dump({ proxies: [entry], 'proxy-groups': [{ name: autoName, type, proxies: [entry.name], ...settings }] });
+        const { groups } = await build('clash', input, { baseConfig });
+        expect(groups.filter(group => group.name === autoName)).toEqual([
+            { name: autoName, type, proxies: ['REJECT', entry.name], ...(type === 'select' ? {} : priorSettings), ...settings }
+        ]);
+    });
+
+    it('preserves an explicit Node Select in inline country mode', async () => {
+        const nodeSelect = clashGroup(nodeName.replace(' ', '\u00a0'), 'REJECT', entry.name);
+        const result = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: { 'proxy-groups': [nodeSelect] }, groupByCountry: true, includeAutoSelect: true
+        });
+        expectMembers(result, nodeSelect.name, nodeSelect.proxies);
+        expect(result.groups.find(group => group.name === fallbackName).proxies).toContain(nodeSelect.name);
+        expect(result.groups.find(group => group.name === fallbackName).proxies).not.toContain(nodeName);
     });
 });
 

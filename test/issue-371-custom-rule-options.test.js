@@ -11,7 +11,7 @@ describe('Issue #371 - custom rule groups keep full proxy choices without countr
     ].join('\n');
 
     const customRules = [
-        { name: 'Custom-Rule', site_rules: ['google'], ip_rules: [], domain_suffix: [], domain_keyword: [] }
+        { name: 'Custom-Rule', site: ['google'] }
     ];
 
     // Take the group labels from the translator so emoji changes in the i18n

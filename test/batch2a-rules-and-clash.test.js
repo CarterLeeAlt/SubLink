@@ -4,10 +4,12 @@ import { createApp, parseSelectedRules } from '../src/app/createApp.jsx';
 import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
 import {
-    CLASH_CONFIG, PREDEFINED_RULE_SETS, SING_BOX_CONFIG, SURGE_CONFIG, UNIFIED_RULES,
-    generateClashRuleSets, generateRuleSets, generateRules
+    CLASH_CONFIG, DIRECT_DEFAULT_RULES, PREDEFINED_RULE_SETS, SING_BOX_CONFIG, SURGE_CONFIG,
+    SURGE_IP_RULE_SET_BASEURL, SURGE_SITE_RULE_SET_BASEURL, UNIFIED_RULES, generateClashRuleSets, generateRuleSets, generateRules, getRuleBatches
 } from '../src/config/index.js';
 import { createTranslator, translations } from '../src/i18n/index.js';
+import { InvalidPayloadError } from '../src/services/errors.js';
+import { convertSurgeIniToJson } from '../src/utils/surgeConfigParser.js';
 
 const proxyUri = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#Fixture-Node';
 const proxy = {
@@ -74,6 +76,111 @@ describe('custom base config IDs', () => {
     });
 });
 
+describe('Surge saved rules and subscription hosts', () => {
+    const proxyLine = `${proxy.name} = ss, ${proxy.server}, ${proxy.port}, encrypt-method=${proxy.cipher}, password=${proxy.password}`;
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('merges remote Host sections by hostname and preserves defaults and their order', async () => {
+        const sources = new Map([
+            ['https://first.example/config', `[Proxy]\n${proxyLine}\n[Host]\na.Example = 192.0.2.1\nOnly.First = 192.0.2.3`],
+            ['https://second.example/config', `[Proxy]\n${proxyLine}\n[Host]\nA.EXAMPLE  = 192.0.2.2\nonly.second = 192.0.2.4`],
+            ['https://third.example/config', `[Proxy]\n${proxyLine}\n[Host]`]
+        ]);
+        vi.stubGlobal('fetch', vi.fn(async url => new Response(sources.get(url))));
+        const result = await convert(createApp(), 'surge', { config: [...sources.keys()].join('\n') });
+        expect(result.status).toBe(200);
+        expect(convertSurgeIniToJson(await result.text()).host).toEqual([
+            ...SURGE_CONFIG.host, 'A.EXAMPLE  = 192.0.2.2', 'Only.First = 192.0.2.3', 'only.second = 192.0.2.4'
+        ]);
+    });
+
+    it('emits saved Rule sections between generated batches and preserves the valid last FINAL line verbatim', async () => {
+        const app = createApp({ kv: new MemoryKVAdapter() });
+        const baseRules = [
+            'IP-CIDR,192.0.2.0/25,Work,no-resolve', 'PROTOCOL,TCP,REJECT',
+            'DOMAIN,local.example,Work', 'RULE-SET,"https://rules.example/domain,no-resolve,list.conf",Work',
+            'SRC-IP,192.0.2.2,Work', 'AND,((DOMAIN,other.example),(PROTOCOL,HTTPS)),Work', 'PROTOCOL,HTTPS,Work',
+            'IP-CIDR6,2001:db8::/32,Work', 'GEOIP,US,Work',
+            'IP-ASN,64512,Work', 'RULE-SET,https://rules.example/ip.txt,Work, no-resolve'
+        ];
+        const saved = await app.request('http://localhost/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'surge', content: {
+                ...SURGE_CONFIG, 'proxy-groups': ['Work = select, DIRECT'],
+                rules: [' ', '# comment', '; comment', '// comment', baseRules[0], 'FINAL,DIRECT',
+                    ...baseRules.slice(1), 'FINAL,Work,dns-failed']
+            } })
+        });
+        expect(saved.status).toBe(200);
+        const configId = await saved.text();
+        const input = `[Proxy]\n${proxyLine}\n[Rule]\nDOMAIN,pasted.example,DIRECT\nFINAL,REJECT`;
+        const expectedRules = [
+            'DOMAIN,custom.example,DIRECT', 'DOMAIN,version.dessci.com,REJECT', 'DOMAIN,captive.apple.com,DIRECT',
+            `RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}private.conf,DIRECT`,
+            'IP-CIDR,198.51.100.0/24,DIRECT,no-resolve', `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}local-net.txt,DIRECT,no-resolve`,
+            ...baseRules,
+            `RULE-SET,${SURGE_SITE_RULE_SET_BASEURL}google.conf,${t('outboundNames.Google')}`,
+            `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}private.txt,DIRECT,no-resolve`,
+            `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}google.txt,${t('outboundNames.Google')},no-resolve`, 'FINAL,Work,dns-failed'
+        ];
+        for (const config of [input, 'https://rules.example/subscription']) {
+            vi.stubGlobal('fetch', vi.fn(async () => new Response(input)));
+            const result = await convert(app, 'surge', { configId, config, selectedRules: '["Google"]',
+                customRules: JSON.stringify([{ name: 'DIRECT', domain: ['custom.example'], ip_cidr: ['198.51.100.0/24'], ip: 'local-net' }]) });
+            expect(result.status).toBe(200);
+            const { rules } = convertSurgeIniToJson(await result.text());
+            const positions = expectedRules.map(rule => rules.indexOf(rule));
+            expect(positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1]))).toBe(true);
+            expect(rules.filter(rule => /^FINAL\s*,/i.test(rule))).toEqual(['FINAL,Work,dns-failed']);
+            expect(rules.some(rule => rule.includes('pasted.example'))).toBe(false);
+        }
+    });
+
+    it.each([
+        ['FINAL,Missing', `FINAL,${t('outboundNames.Fall Back')}`],
+        [`final ,  ${proxy.name}  ,dns-failed`, `final ,  ${proxy.name}  ,dns-failed`],
+        ['FINAL,DIRECT', 'FINAL,DIRECT'],
+        ['FINAL,REJECT,dns-failed', 'FINAL,REJECT,dns-failed'],
+        ...['reject-tinygif', 'REJECT-DROP', 'Reject-No-Drop', 'compatible'].map(policy => {
+            const line = `FINAL,${policy},dns-failed`;
+            return [line, line];
+        })
+    ])('validates the last saved FINAL target in %s', async (final, expected) => {
+        const kv = new MemoryKVAdapter();
+        const configId = 'surge_final';
+        await kv.put(`cfg:${configId}`, JSON.stringify({ ...SURGE_CONFIG, rules: ['FINAL,DIRECT', final] }));
+        const result = await convert(createApp({ kv }), 'surge', { configId, selectedRules: '[]' });
+        expect(result.status).toBe(200);
+        expect(convertSurgeIniToJson(await result.text()).rules.filter(rule => /^FINAL\s*,/i.test(rule))).toEqual([expected]);
+    });
+
+    it('keeps case-sensitive inline rulesets from a saved INI profile', async () => {
+        const app = createApp({ kv: new MemoryKVAdapter() });
+        const content = '[Rule]\nRULE-SET,Office,DIRECT\nRULE-SET,office,REJECT\n' +
+            '[Ruleset Office]\nDOMAIN,office.example\n[Ruleset office]\nDOMAIN,blocked.example';
+        const saved = await app.request('http://localhost/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: 'surge', content: convertSurgeIniToJson(content) })
+        });
+        expect(saved.status).toBe(200);
+        const configId = await saved.text();
+        const subscription = `[Proxy]\n${proxyLine}\n[Ruleset Office]\nDOMAIN,overridden.example\n` +
+            '[Ruleset Imported]\nDOMAIN,imported.example';
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(subscription)));
+        for (const config of [subscription, 'https://rules.example/subscription']) {
+            const result = await convert(app, 'surge', { configId, config, selectedRules: '[]' });
+            expect(result.status).toBe(200);
+            const text = await result.text();
+            expect(text).toContain('[Ruleset Office]\nDOMAIN,office.example');
+            expect(text).toContain('[Ruleset office]\nDOMAIN,blocked.example');
+            expect(text).not.toMatch(/^(?:DOMAIN,(?:overridden|imported)\.example|\[Ruleset Imported\])$/m);
+            const parsed = convertSurgeIniToJson(text);
+            expect(parsed.rules).toEqual(expect.arrayContaining(['RULE-SET,Office,DIRECT', 'RULE-SET,office,REJECT']));
+            expect(parsed.rulesets).toEqual({ Office: ['DOMAIN,office.example'], office: ['DOMAIN,blocked.example'] });
+        }
+    });
+});
+
 describe('Clash proxy groups', () => {
     afterEach(() => vi.unstubAllGlobals());
 
@@ -86,7 +193,7 @@ describe('Clash proxy groups', () => {
                 { name: 'Child', type: 'select', proxies: ['Node Child', 'Provider Child'] },
                 { name: 'Node Child', type: 'select', proxies: [proxy.name] },
                 { name: 'Provider Child', type: 'select', use: ['fixture', 'unknown'] },
-                { name: 'Empty', type: 'select', proxies: ['Missing'], use: ['unknown'] }
+                { name: 'Empty', type: 'select', proxies: ['Missing'] }
             ]
         });
         const response = await convert(createApp(), 'clash', { config });
@@ -120,15 +227,16 @@ describe('Clash proxy groups', () => {
         }
     });
 
-    it('attaches providers to a preconfigured Node Select before removing its static members', async () => {
+    it('preserves a preconfigured Node Select in provider-only country mode', async () => {
         const name = t('outboundNames.Node Select');
         const base = { ...CLASH_CONFIG, 'proxy-groups': [{ name, type: 'select', proxies: ['DIRECT'] }] };
         vi.stubGlobal('fetch', vi.fn(async () => new Response(yaml.dump({ proxies: [proxy] }))));
         const builder = new ClashConfigBuilder('https://example.com/provider.yaml', [], [], base, 'en-US', null, true);
         const output = yaml.load(await builder.build());
-        expect(findGroup(output, name).use).toEqual(Object.keys(output['proxy-providers']));
-        expect(findGroup(output, name).use).toHaveLength(1);
-        expect(findGroup(output, name)).not.toHaveProperty('proxies');
+        expect(findGroup(output, name)).toEqual(base['proxy-groups'][0]);
+        const providerNames = Object.keys(output['proxy-providers']);
+        expect(providerNames).toHaveLength(1);
+        expect(findGroup(output, t('outboundNames.Fall Back')).use).toEqual(providerNames);
     });
 
     it.each(['select', 'load-balance'])('rejects empty %s groups from the base configuration', async type => {
@@ -240,10 +348,11 @@ describe('rule generation', () => {
         expect(byName['Social Media'].site_rules).toEqual(['tiktok', 'linkedin']);
     });
 
-    it('keeps upstream rule IDs with ! or @ and drops invalid path characters', () => {
+    it('keeps upstream rule IDs with ! or @, lowercases them and drops invalid path characters', () => {
         const valid = ['category-ai-!cn', 'geolocation-!cn', 'google@cn', 'work.example'];
         const invalid = ['.hidden', 'a..b', 'a/b', 'a\\b', 'a?b', 'a#b', 'a%b', 'a b'];
-        const customRules = [{ name: 'Test', site: [...valid, ...invalid], ip: [...valid, ...invalid] }];
+        const identifiers = [...valid.map(value => value.toUpperCase()), ...invalid];
+        const customRules = [{ name: 'Test', site: identifiers, ip: identifiers }];
         expect(generateRules('minimal', customRules)[0]).toMatchObject({ site_rules: valid, ip_rules: valid });
 
         const { site_rule_sets, ip_rule_sets } = generateRuleSets('minimal', customRules);
@@ -262,8 +371,36 @@ describe('rule generation', () => {
         }
     });
 
+    it('orders overlapping built-in lists and defaults Education to DIRECT when selected', () => {
+        const names = UNIFIED_RULES.map(rule => rule.name);
+        const index = name => names.indexOf(name);
+        expect(names).not.toContain('Private');
+        expect(index('Google')).toBeLessThan(index('Education'));
+        expect(names.slice(index('AI Services'), index('Location:CN') + 1)).toEqual(['AI Services', 'Education', 'Location:CN']);
+        expect(names.slice(index('Github'), index('Microsoft') + 1)).toEqual(['Github', 'Cloud Services', 'Microsoft']);
+        expect(index('Cloud Services')).toBeLessThan(index('Streaming'));
+        expect(UNIFIED_RULES.find(rule => rule.name === 'Telegram')).toMatchObject({ site_rules: ['telegram'], ip_rules: ['telegram'] });
+        expect(UNIFIED_RULES.find(rule => rule.name === 'Streaming').site_rules).not.toContain('hulu');
+        expect(DIRECT_DEFAULT_RULES).toEqual(new Set(['Education', 'Location:CN']));
+        expect(generateRules()).toEqual(generateRules('balanced'));
+    });
+
+    it('keeps standalone rules in order when there is no system direct rule', () => {
+        const rules = [{ ip_rules: ['google'] }, { ip_cidr: ['192.0.2.0/24'] }];
+        expect(getRuleBatches(rules)).toEqual(rules.map(rule => [rule]));
+        expect(getRuleBatches([])).toEqual([]);
+    });
+
+    it('requires a name in full rule generation and checks tag collisions in all generators', () => {
+        expect(() => generateRules([], [{ ip: 'custom' }])).toThrow(InvalidPayloadError);
+        expect(Object.keys(generateClashRuleSets([], [{ site: 'CUSTOM' }]).site_rule_providers)).toEqual(['private', 'custom']);
+        for (const generate of [generateRules, generateRuleSets, generateClashRuleSets]) {
+            expect(() => generate([], [{ name: 'Test', site: 'GOOGLE-IP' }])).toThrow('rule-set tag "google-ip"');
+        }
+    });
+
     it.each(['toString', 'constructor'])('treats %s as an unknown preset', async (name) => {
-        expect(parseSelectedRules(name)).toEqual(PREDEFINED_RULE_SETS.minimal);
+        expect(() => parseSelectedRules(name)).toThrow('Invalid selectedRules');
         for (const generate of [generateRules, generateRuleSets, generateClashRuleSets]) {
             expect(generate(name)).toEqual(generate('unknown-preset'));
         }
@@ -271,11 +408,56 @@ describe('rule generation', () => {
 
         const app = createApp();
         const response = await convert(app, 'clash', { selectedRules: name });
-        expect(response.status).toBe(200);
-        expect(yaml.load(await response.text())['rule-providers']).toHaveProperty('private-ip');
+        expect(response.status).toBe(400);
+        expect(await response.text()).toContain('Valid presets: minimal, balanced, comprehensive');
         const subconverter = await app.request(`http://localhost/subconverter?selectedRules=${name}`);
         expect(subconverter.status).toBe(400);
         expect(await subconverter.text()).toContain('not a valid preset name');
+    });
+
+    describe.each(['singbox', 'clash', 'surge', 'subconverter'])('/%s rule parameter validation', route => {
+        it.each(['balnced', '[', '{}', 'null', '["Google",false]'])('rejects invalid selectedRules %s with 400', async selectedRules => {
+            const response = await convert(createApp(), route, { selectedRules });
+            expect(response.status).toBe(400);
+            const error = await response.text();
+            expect(error).toContain(`Invalid selectedRules: "${selectedRules}"`);
+            expect(error).toContain('Valid presets: minimal, balanced, comprehensive');
+        });
+
+        it.each([
+            ['[', 'expected a JSON array'],
+            ['null', 'expected a JSON array'],
+            ['{}', 'expected a JSON array'],
+            ['[null]', 'rule 1 must be an object'],
+            ['[[]]', 'rule 1 must be an object'],
+            ['[42]', 'rule 1 must be an object'],
+            ['[{"domain":"office.example"}]', 'rule 1 requires a name'],
+            ['[{"name":42,"domain":"office.example"}]', 'rule 1 name must be a string'],
+            ['[{"name":"One","site":"LOCAL-IP","ip":"local"}]', 'rule-set tag "local-ip"'],
+            ['[{"name":"One","site":"LOCAL-IP"},{"name":"Two","ip":"local"}]', 'rule-set tag "local-ip"'],
+            ...['private', 'cn', 'google', 'telegram'].map(ip => [
+                JSON.stringify([{ name: 'One', site: `${ip.toUpperCase()}-IP` }]), `rule-set tag "${ip}-ip"`
+            ])
+        ])('rejects customRules %s with 400', async (customRules, message) => {
+            const response = await convert(createApp(), route, { selectedRules: '[]', customRules });
+            expect(response.status).toBe(400);
+            expect(await response.text()).toContain(message);
+        });
+
+        it('skips blank drafts and trims names before building rules and groups', async () => {
+            const app = createApp();
+            const request = async customRules => {
+                const response = await convert(app, route, { selectedRules: '[]', customRules: JSON.stringify(customRules) });
+                expect(response.status).toBe(200);
+                return (await response.text()).replace(/^#!MANAGED-CONFIG[^\n]*\n/, '');
+            };
+            const expected = await request([{ name: 'Office', domain_suffix: 'office.example' }]);
+            expect(expected).toContain('office.example');
+            expect(await request([
+                {}, { name: ' ', site: ' , ', ip: [], domain: [' '] },
+                { name: ' Office ', domain_suffix: ' office.example ' }
+            ])).toBe(expected);
+        });
     });
 
     it('uses built-in actions and preserves dotted custom names across the three clients', async () => {
@@ -366,7 +548,7 @@ describe('rule generation', () => {
             selectedRules: JSON.stringify(['Private', 'Non-China']),
             customRules: JSON.stringify([
                 { name: 'REJECT', protocol: ['quic'] },
-                { name: 'DIRECT', protocol: 'tls', domain: 'guarded.example' },
+                { name: 'DIRECT', protocol: 'tls', domain: 'guarded.example', domain_suffix: 'suffix.example', domain_keyword: 'keyword' },
                 { name: 'REJECT', ip_cidr: ['10.1.0.0/16'] }
             ])
         });
@@ -379,14 +561,62 @@ describe('rule generation', () => {
             { clash_mode: 'global', outbound: t('outboundNames.Node Select') }
         ]);
         expect(rules.filter(rule => rule.protocol?.includes('tls'))).toEqual([
-            { domain: ['guarded.example'], protocol: ['tls'], outbound: 'DIRECT' }
+            { domain: ['guarded.example'], protocol: ['tls'], outbound: 'DIRECT' },
+            { domain_suffix: ['suffix.example'], protocol: ['tls'], outbound: 'DIRECT' },
+            { domain_keyword: ['keyword'], protocol: ['tls'], outbound: 'DIRECT' }
         ]);
         expect(rules[4]).toEqual({ protocol: ['quic'], action: 'reject' });
         expect(rules.slice(5)).toContainEqual({ rule_set: ['geolocation-!cn'], outbound: t('outboundNames.Non-China') });
         expect(rules.slice(-2)).toEqual([
             { ip_cidr: ['10.1.0.0/16'], action: 'reject' },
-            { rule_set: ['private-ip'], outbound: t('outboundNames.Private') }
+            { ip_is_private: true, outbound: 'DIRECT' }
         ]);
+    });
+
+    it('preserves custom target IP rule priority ahead of built-in sets in all four outputs', async () => {
+        const app = createApp();
+        const params = {
+            selectedRules: 'minimal',
+            customRules: JSON.stringify([
+                { name: 'First', ip: 'GOOGLE', ip_cidr: '192.0.2.0/24' },
+                { name: 'Second', ip: 'TELEGRAM', ip_cidr: '2001:db8::/64' }
+            ])
+        };
+        const china = t('outboundNames.Location:CN');
+        const responses = await Promise.all(['singbox', 'clash', 'surge', 'subconverter'].map(route => convert(app, route, params)));
+        expect(responses.map(response => response.status)).toEqual([200, 200, 200, 200]);
+        const [singbox, clash, surge, subconverter] = await Promise.all(responses.map(response => response.text()));
+
+        expect(JSON.parse(singbox).route.rules.slice(-6)).toEqual([
+            { ip_cidr: ['192.0.2.0/24'], outbound: 'First' }, { rule_set: ['google-ip'], outbound: 'First' },
+            { ip_cidr: ['2001:db8::/64'], outbound: 'Second' }, { rule_set: ['telegram-ip'], outbound: 'Second' },
+            { ip_is_private: true, outbound: 'DIRECT' }, { rule_set: ['cn-ip'], outbound: china }
+        ]);
+        expect(yaml.load(clash).rules.slice(-7, -1)).toEqual([
+            'IP-CIDR,192.0.2.0/24,First,no-resolve', 'RULE-SET,google-ip,First,no-resolve',
+            'IP-CIDR,2001:db8::/64,Second,no-resolve', 'RULE-SET,telegram-ip,Second,no-resolve',
+            'RULE-SET,private-ip,DIRECT,no-resolve', `RULE-SET,cn-ip,${china},no-resolve`
+        ]);
+        expect(surge.split('\n').slice(-7, -1)).toEqual([
+            'IP-CIDR,192.0.2.0/24,First,no-resolve', `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}google.txt,First,no-resolve`,
+            'IP-CIDR6,2001:db8::/64,Second,no-resolve', `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}telegram.txt,Second,no-resolve`,
+            `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}private.txt,DIRECT,no-resolve`, `RULE-SET,${SURGE_IP_RULE_SET_BASEURL}cn.txt,${china},no-resolve`
+        ]);
+        expect(subconverter.split('\n').filter(line => line.endsWith(',no-resolve'))).toEqual([
+            'ruleset=First,[]IP-CIDR,192.0.2.0/24,no-resolve', 'ruleset=First,[]GEOIP,google,no-resolve',
+            'ruleset=Second,[]IP-CIDR6,2001:db8::/64,no-resolve', 'ruleset=Second,[]GEOIP,telegram,no-resolve',
+            'ruleset=DIRECT,[]GEOIP,private,no-resolve', `ruleset=${china},[]GEOIP,cn,no-resolve`
+        ]);
+    });
+
+    it('emits Subconverter predefined inline domains before predefined GEOSITE rules', async () => {
+        const response = await convert(createApp(), 'subconverter', { selectedRules: 'balanced' });
+        const lines = (await response.text()).split('\n');
+        const inline = `ruleset=${t('outboundNames.Financial')},[]DOMAIN-SUFFIX,bitget.com`;
+        const firstBusinessSite = `ruleset=${t('outboundNames.Youtube')},[]GEOSITE,youtube`;
+        expect(lines).toContain(inline);
+        expect(lines).toContain(firstBusinessSite);
+        expect(lines.indexOf(inline)).toBeLessThan(lines.indexOf(firstBusinessSite));
     });
 
     it('keeps a custom domain exception before a protocol-only rule and both before built-in domains', async () => {

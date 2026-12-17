@@ -615,7 +615,7 @@ export const formLogicFn = () => {
                     this.selectedPredefinedRule = 'custom';
                     this.selectedRules = selectedRules;
                 } else {
-                    this.selectedPredefinedRule = Object.hasOwn(window.PREDEFINED_RULE_SETS, selection) ? selection : 'minimal';
+                    this.selectedPredefinedRule = Object.hasOwn(window.PREDEFINED_RULE_SETS, selection) ? selection : 'balanced';
                     this.applyPredefinedRule();
                 }
 

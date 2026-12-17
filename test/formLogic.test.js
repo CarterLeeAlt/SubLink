@@ -95,7 +95,9 @@ describe('general settings', () => {
     data.populateFormFromUrl(new URL('https://sublink.example/clash?group_by_country=false&include_auto_select=1'));
 
     expect(settingsState(data)).toEqual([false, false, false]);
-    expect(data.showAdvanced).toBe(false);
+    expect(data.selectedPredefinedRule).toBe('balanced');
+    expect(data.selectedRules).toEqual(PREDEFINED_RULE_SETS.balanced);
+    expect(data.showAdvanced).toBe(true);
   });
 
   it.each([

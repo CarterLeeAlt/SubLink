@@ -79,6 +79,7 @@ export function convertSurgeIniToJson(content) {
             continue;
         }
         const sectionName = currentSection.toLowerCase();
+        const rulesetName = currentSection.match(/^ruleset\s+(.+)$/i)?.[1].trim();
         if (sectionName === 'general' || sectionName === 'replica') {
             const equalsIndex = line.indexOf('=');
             if (equalsIndex === -1) continue;
@@ -93,12 +94,16 @@ export function convertSurgeIniToJson(content) {
             ensureArray('proxy-groups').push(line);
         } else if (sectionName === 'rule') {
             ensureArray('rules').push(line);
+        } else if (rulesetName) {
+            const rulesets = config.rulesets ??= Object.create(null);
+            (rulesets[rulesetName] ??= []).push(line);
         } else {
             ensureArray(sectionName).push(line);
         }
     }
 
-    if (!config.general && !config.replica && !config.proxies && !config['proxy-groups']) {
+    if (!config.general && !config.replica && !config.proxies && !config['proxy-groups'] &&
+        !config.rules && !config.rulesets) {
         throw new Error('Unable to parse Surge INI content');
     }
 

@@ -13,8 +13,8 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
                        'ss://YWVzLTI1Ni1nY206dGVzdA==@uk1.example.com:8388#UK-Node-1';
 
     const customRules = [
-        { name: 'Custom-Rule-1', site_rules: ['google'], ip_rules: [], domain_suffix: [], domain_keyword: [] },
-        { name: 'Custom-Rule-2', site_rules: ['github'], ip_rules: [], domain_suffix: [], domain_keyword: [] }
+        { name: 'Custom-Rule-1', site: ['google'] },
+        { name: 'Custom-Rule-2', site: ['github'] }
     ];
 
     // Expected translated names for zh-CN locale

@@ -32,48 +32,77 @@ function buildConfig(version, baseConfig, selectedRules = [], customRules = [], 
 }
 
 describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ version, baseConfig }) => {
-    it('keeps fake IP scoped to known foreign domains and resolves unknown domains through the proxy', async () => {
-        const config = await buildConfig(version, baseConfig);
-        const policyRules = version === '1.11' ? config.dns.rules.slice(1) : config.dns.rules;
+    const legacy = version === '1.11';
+    const emptyResponse = legacy ? { server: 'dns_noerror', disable_cache: true } : { action: 'predefined', rcode: 'NOERROR' };
 
-        expect(policyRules.slice(0, -1)).toEqual([
-            {
-                clash_mode: 'direct',
-                query_type: ['A', 'AAAA', 'CNAME'],
-                server: 'dns_direct'
-            },
-            {
-                rule_set: ['geolocation-cn', 'cn', 'private'],
-                query_type: ['A', 'AAAA', 'CNAME'],
-                server: 'dns_direct'
-            },
-            {
-                domain: CONNECTIVITY_CHECK_DOMAINS.domain,
-                query_type: ['A', 'AAAA', 'CNAME'],
-                server: 'dns_direct'
-            },
-            {
-                domain_suffix: CONNECTIVITY_CHECK_DOMAINS.domain_suffix,
-                query_type: ['A', 'AAAA', 'CNAME'],
-                server: 'dns_direct'
-            },
-            {
-                rule_set: 'geolocation-!cn',
-                query_type: ['A', 'AAAA'],
-                server: 'dns_fakeip'
-            },
-            {
-                query_type: ['A', 'AAAA', 'CNAME'],
-                server: 'dns_proxy'
-            }
+    it('uses IPv4-only Fake-IP, system DNS for private names and proxy DNS for unmatched queries', async () => {
+        const config = await buildConfig(version, baseConfig);
+        const dns = config.dns;
+        expect(legacy ? dns.rules.slice(1) : dns.rules).toEqual([
+            { query_type: ['AAAA'], ...emptyResponse },
+            { clash_mode: 'direct', server: 'dns_direct' },
+            { rule_set: ['private'], server: 'dns_local' },
+            { rule_set: ['geolocation-cn', 'cn'], server: 'dns_direct' },
+            { domain: CONNECTIVITY_CHECK_DOMAINS.domain, server: 'dns_direct' },
+            { domain_suffix: CONNECTIVITY_CHECK_DOMAINS.domain_suffix, server: 'dns_direct' },
+            { rule_set: 'geolocation-!cn', query_type: ['HTTPS', 'SVCB'], ...emptyResponse },
+            { rule_set: 'geolocation-!cn', query_type: ['A'], server: 'dns_fakeip' }
         ]);
-        expect(config.dns.servers.find(server => server.tag === 'dns_proxy').detour).toBe('🚀 节点选择');
-        expect(config.dns.final).toBe('dns_direct');
-        expect(policyRules.at(-1)).toEqual(version === '1.11' ? {
-            query_type: ['A', 'AAAA', 'CNAME'], invert: true, server: 'dns_direct', disable_cache: true
-        } : {
-            query_type: ['A', 'AAAA', 'CNAME'], invert: true, action: 'predefined', rcode: 'REFUSED'
-        });
+        expect(dns.strategy).toBe('ipv4_only');
+        expect(dns.final).toBe('dns_proxy');
+        expect(config.inbounds.find(inbound => inbound.type === 'tun').address).toBe('172.19.0.1/30');
+        expect(config.route.rules).not.toContainEqual({ action: 'resolve' });
+
+        const servers = Object.fromEntries(dns.servers.map(server => [server.tag, server]));
+        const detour = '🚀 节点选择';
+        if (legacy) {
+            expect(servers.dns_proxy).toEqual({ tag: 'dns_proxy', address: 'tls://1.1.1.1', detour });
+            expect(servers.dns_local).toEqual({ tag: 'dns_local', address: 'local', detour: 'DIRECT' });
+            expect(servers.dns_noerror).toEqual({ tag: 'dns_noerror', address: 'rcode://success' });
+            expect(dns.fakeip).toEqual({ enabled: true, inet4_range: '198.18.0.0/15' });
+        } else {
+            expect(servers.dns_proxy).toEqual({ tag: 'dns_proxy', type: 'tls', server: '1.1.1.1', detour });
+            expect(servers.dns_local).toEqual({ tag: 'dns_local', type: 'local' });
+            expect(servers.dns_fakeip).toEqual({ tag: 'dns_fakeip', type: 'fakeip', inet4_range: '198.18.0.0/15' });
+            expect(config.outbounds.find(outbound => outbound.tag === 'DIRECT'))
+                .toEqual({ type: 'direct', tag: 'DIRECT', domain_resolver: 'dns_direct' });
+        }
+    });
+
+    it('pairs selected built-in inline domains with matching empty answers and Fake-IP rules', async () => {
+        const config = await buildConfig(version, baseConfig, ['Meta', 'X Corp', 'Financial', 'Location:CN'], [
+            { name: 'UserScope', domain_suffix: ['user.example'] }
+        ]);
+        const index = config.dns.rules.findIndex(rule => rule.server === 'dns_fakeip');
+        const [blocked, fakeIp] = config.dns.rules.slice(index + 1);
+        expect(config.dns.rules.slice(index + 1)).toHaveLength(2);
+        expect(fakeIp.domain_suffix).toEqual(expect.arrayContaining(['ecto1usercontent.com', 'grok-sandbox.com', 'binance.click']));
+        expect(fakeIp.domain_suffix).not.toContain('user.example');
+        expect(new Set(fakeIp.domain_suffix).size).toBe(fakeIp.domain_suffix.length);
+        expect(fakeIp).toEqual({ domain_suffix: fakeIp.domain_suffix, query_type: ['A'], server: 'dns_fakeip' });
+        expect(blocked).toEqual({ domain_suffix: fakeIp.domain_suffix, query_type: ['HTTPS', 'SVCB'], ...emptyResponse });
+    });
+
+    it.each(['server', 'rule'])('leaves an override without a Fake-IP %s alone', async missing => {
+        const override = structuredClone(baseConfig);
+        if (missing === 'server') {
+            override.dns.servers = override.dns.servers.filter(server => server.tag !== 'dns_fakeip');
+        } else {
+            override.dns.rules = override.dns.rules.filter(rule => rule.server !== 'dns_fakeip');
+        }
+        const config = await buildConfig(version, override, ['Meta']);
+        expect(config.dns.rules).toEqual(override.dns.rules);
+    });
+
+    it('follows the existing Fake-IP query types, defaulting to A if omitted', async () => {
+        const override = structuredClone(baseConfig);
+        const rule = override.dns.rules.find(entry => entry.server === 'dns_fakeip');
+        rule.query_type = ['A', 'CNAME'];
+        const explicit = await buildConfig(version, override, ['Meta']);
+        expect(explicit.dns.rules.at(-1).query_type).toEqual(['A', 'CNAME']);
+        delete rule.query_type;
+        const implicit = await buildConfig(version, override, ['Meta']);
+        expect(implicit.dns.rules.at(-1).query_type).toEqual(['A']);
     });
 
     it('resolves outbound server domains independently of proxied DNS queries', async () => {
@@ -107,7 +136,7 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
         }
     });
 
-    it('includes every required DNS rule set without Location:CN or Private selected', async () => {
+    it('includes every required DNS rule set without Location:CN selected', async () => {
         const config = await buildConfig(version, baseConfig, ['Google']);
         const availableTags = config.route.rule_set.map(ruleSet => ruleSet.tag);
         const referencedTags = config.dns.rules.flatMap(rule => {
@@ -132,12 +161,22 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
         ]);
         const tags = config.route.rule_set.map(ruleSet => ruleSet.tag);
 
-        expect(tags).toEqual(['private', 'geolocation-cn', 'cn', 'geolocation-!cn', 'private-ip', 'cn-ip']);
+        expect(tags).toEqual(['geolocation-cn', 'cn', 'private', 'geolocation-!cn', 'private-ip', 'cn-ip']);
         expect(config.route.rules).toContainEqual({
             rule_set: ['geolocation-cn', 'cn'],
             outbound: 'OtherCN'
         });
     });
+});
+
+it('does not attach an inline NOERROR rule to a sing-box 1.11 policy without that server', async () => {
+    const baseConfig = structuredClone(SING_BOX_CONFIG_V1_11);
+    baseConfig.dns.servers = baseConfig.dns.servers.filter(server => server.tag !== 'dns_noerror');
+    baseConfig.dns.rules = baseConfig.dns.rules.filter(rule => rule.server !== 'dns_noerror');
+    const config = await buildConfig('1.11', baseConfig, ['Meta']);
+    expect(config.dns.rules.slice(baseConfig.dns.rules.length)).toEqual([
+        { domain_suffix: expect.arrayContaining(['ecto1usercontent.com']), query_type: ['A'], server: 'dns_fakeip' }
+    ]);
 });
 
 describe.each(versions.filter(({ version }) => version !== '1.11'))('sing-box $version bootstrap resolver', ({ version, baseConfig }) => {
@@ -243,7 +282,7 @@ describe.each(versions.filter(({ version }) => version !== '1.11'))('sing-box $v
 describe('sing-box rule-set collection', () => {
     it('deduplicates all sources while preserving first-seen order and custom URLs', () => {
         const customRules = [
-            { site: 'google,custom-site,cn,custom-site', ip: ['google', 'custom-net'] },
+            { site: 'Google,Custom-Site,CN,custom-site', ip: ['GOOGLE', 'Custom-Net'] },
             { site: ['custom-site', 'second-site'], ip: 'custom-net,second-net' }
         ];
         const originalRules = structuredClone(customRules);
@@ -269,7 +308,7 @@ describe('sing-box rule-set collection', () => {
             ip: [...unsafeIds, 'safe-net']
         }]);
 
-        expect(site_rule_sets.map(rule => rule.tag)).toEqual(['private', 'geolocation-cn', 'cn', 'geolocation-!cn', 'safe-site.example']);
-        expect(ip_rule_sets.map(rule => rule.tag)).toEqual(['private-ip', 'safe-net-ip']);
+        expect(site_rule_sets.map(rule => rule.tag)).toEqual(['geolocation-cn', 'cn', 'private', 'geolocation-!cn', 'safe-site.example']);
+        expect(ip_rule_sets.map(rule => rule.tag)).toEqual(['safe-net-ip']);
     });
 });

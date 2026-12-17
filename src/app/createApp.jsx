@@ -18,9 +18,10 @@ import { ConfigStorageService } from '../services/configStorageService.js';
 import { ServiceError, InvalidPayloadError, MissingDependencyError, NotFoundError } from '../services/errors.js';
 import { fetchSubscriptionText } from '../parsers/subscription/httpSubscriptionFetcher.js';
 import { normalizeRuntime } from '../runtime/runtimeConfig.js';
-import { PREDEFINED_RULE_SETS, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateSubconverterConfig } from '../config/index.js';
+import { PREDEFINED_RULE_SETS, UNIFIED_RULES, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateSubconverterConfig, normalizeCustomRules } from '../config/index.js';
 
 const DEFAULT_USER_AGENT = 'curl/7.74.0';
+const VALID_SELECTED_RULE_NAMES = new Set([...UNIFIED_RULES.map(rule => rule.name), 'Private']);
 const SHORT_LINK_ROUTES = { b: 'singbox', c: 'clash', x: 'xray', s: 'surge' };
 const XRAY_PROXY_URI = /^(ss|ssr|vmess|vless|trojan|hysteria|hysteria2|hy2|tuic|anytls|socks[45]?|wireguard|https?):\/\/\S/i;
 
@@ -192,29 +193,10 @@ export function createApp(bindings = {}) {
 
     app.get('/subconverter', (c) => {
         try {
-            const rawSelectedRules = c.req.query('selectedRules');
-            let selectedRules;
-
-            if (!rawSelectedRules) {
-                selectedRules = PREDEFINED_RULE_SETS.balanced;
-            } else if (Object.hasOwn(PREDEFINED_RULE_SETS, rawSelectedRules)) {
-                selectedRules = PREDEFINED_RULE_SETS[rawSelectedRules];
-            } else {
-                try {
-                    const parsed = JSON.parse(rawSelectedRules);
-                    if (Array.isArray(parsed)) {
-                        selectedRules = parsed;
-                    } else {
-                        return c.text('Invalid selectedRules: must be a preset name (minimal, balanced, comprehensive) or a JSON array', 400);
-                    }
-                } catch {
-                    return c.text(`Invalid selectedRules: "${rawSelectedRules}" is not a valid preset name or JSON array. Valid presets: minimal, balanced, comprehensive`, 400);
-                }
-            }
-
+            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
             const includeAutoSelect = parseBooleanFlag(c.req.query('include_auto_select'));
             const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
+            const customRules = parseCustomRules(c.req.query('customRules'));
             const lang = c.get('lang');
 
             const config = generateSubconverterConfig({
@@ -222,7 +204,8 @@ export function createApp(bindings = {}) {
                 customRules,
                 lang,
                 includeAutoSelect,
-                groupByCountry
+                groupByCountry,
+                target: c.req.query('target') ?? 'clash'
             });
 
             return c.text(config, 200, {
@@ -390,7 +373,7 @@ function readBuilderOptions(c, params) {
     const clashUiDisabled = params.get('enable_clash_ui') === 'false';
     return {
         selectedRules: parseSelectedRules(params.get('selectedRules')),
-        customRules: parseJsonArray(params.get('customRules')),
+        customRules: parseCustomRules(params.get('customRules')),
         lang: params.get('lang') || c.get('lang'),
         ua: readUserAgent(c, params),
         groupByCountry: parseBooleanFlag(params.get('group_by_country')),
@@ -403,25 +386,39 @@ function readBuilderOptions(c, params) {
 }
 
 export function parseSelectedRules(raw) {
-    if (raw == null || raw === '') return undefined;
+    if (raw == null || raw === '') return PREDEFINED_RULE_SETS.balanced;
 
-    // 首先检查是否是预设名称 (minimal, balanced, comprehensive)
-    // 这确保向后兼容主分支的 API 行为
     if (typeof raw === 'string' && Object.hasOwn(PREDEFINED_RULE_SETS, raw)) {
         return PREDEFINED_RULE_SETS[raw];
     }
 
-    return parseJsonArray(raw, PREDEFINED_RULE_SETS.minimal);
+    const presets = Object.keys(PREDEFINED_RULE_SETS).join(', ');
+    const message = `Invalid selectedRules: "${raw}" is not a valid preset name or JSON array of strings. Valid presets: ${presets}`;
+    const selected = parseRuleArray(raw, message);
+    if (!selected.every(rule => typeof rule === 'string')) throw new InvalidPayloadError(message);
+    const invalidNames = selected.filter(name => !VALID_SELECTED_RULE_NAMES.has(name));
+    if (invalidNames.length > 0) {
+        throw new InvalidPayloadError(`Invalid selectedRules names: ${invalidNames.map(name => JSON.stringify(name)).join(', ')}`);
+    }
+    return selected;
 }
 
-function parseJsonArray(raw, fallback = []) {
-    if (!raw) return fallback;
+function parseCustomRules(raw) {
+    if (raw == null || raw === '') return [];
+    const customRules = parseRuleArray(raw, 'Invalid customRules: expected a JSON array of rule objects');
+    return normalizeCustomRules(customRules);
+}
+
+function parseRuleArray(raw, message) {
+    if (typeof raw !== 'string') throw new InvalidPayloadError(message);
+    let parsed;
     try {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : fallback;
+        parsed = JSON.parse(raw);
     } catch {
-        return fallback;
+        throw new InvalidPayloadError(message);
     }
+    if (!Array.isArray(parsed)) throw new InvalidPayloadError(message);
+    return parsed;
 }
 
 function parseBooleanFlag(value) {
