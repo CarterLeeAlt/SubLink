@@ -92,10 +92,12 @@ describe('rule selection and translations', () => {
         expect(omitted).toBe(await request(''));
         expect(empty).toBe(await request('["Private"]'));
         expect(empty).toBe(await request('["Bilibili"]'));
-        expect(empty).toBe(await request('["Private","Bilibili"]'));
-        const legacyWithChina = await request('["Bilibili","Location:CN"]');
+        expect(empty).toBe(await request('["Cloud Services"]'));
+        expect(empty).toBe(await request('["Private","Bilibili","Cloud Services"]'));
+        const legacyWithChina = await request('["Bilibili","Cloud Services","Location:CN"]');
         expect(legacyWithChina).toBe(await request('["Location:CN"]'));
         expect(legacyWithChina).not.toContain('Bilibili');
+        expect(legacyWithChina).not.toContain('Cloud Services');
         const streaming = UNIFIED_RULES.find(rule => rule.name === 'Streaming');
         expect(streaming.site_rules).toContain('primevideo');
         expect(streaming.site_rules).not.toContain('amazon');

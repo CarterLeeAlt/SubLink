@@ -380,8 +380,8 @@ describe('rule generation', () => {
         expect(names).not.toContain('Private');
         expect(index('Google')).toBeLessThan(index('Education'));
         expect(names.slice(index('X Corp'), index('Location:CN') + 1)).toEqual(['X Corp', 'OpenAI', 'Anthropic', 'AI Services', 'Education', 'Location:CN']);
-        expect(names.slice(index('Github'), index('Microsoft') + 1)).toEqual(['Github', 'Cloud Services', 'Microsoft']);
-        expect(index('Cloud Services')).toBeLessThan(index('Streaming'));
+        expect(names).not.toContain('Cloud Services');
+        expect(names.slice(index('Github'), index('Microsoft') + 1)).toEqual(['Github', 'Microsoft']);
         expect(UNIFIED_RULES.find(rule => rule.name === 'Telegram')).toMatchObject({ site_rules: ['telegram'], ip_rules: ['telegram'] });
         expect(UNIFIED_RULES.find(rule => rule.name === 'Streaming').site_rules).not.toContain('hulu');
         expect(DIRECT_DEFAULT_RULES).toEqual(new Set(['Education', 'Location:CN']));
