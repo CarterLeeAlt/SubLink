@@ -70,7 +70,13 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
             for (const line of [...existingHosts, ...this.config.host]) {
                 if (typeof line === 'string') byHostname.set(line.split('=', 1)[0].trim().toLowerCase(), line);
             }
-            this.config.host = [...byHostname.values()];
+            // Surge [Host] matches top-down, so concrete hostnames must precede * and ? wildcard entries.
+            const concrete = [];
+            const wildcards = [];
+            for (const [host, line] of byHostname.entries()) {
+                (/[*?]/.test(host) ? wildcards : concrete).push(line);
+            }
+            this.config.host = [...concrete, ...wildcards];
         }
     }
 

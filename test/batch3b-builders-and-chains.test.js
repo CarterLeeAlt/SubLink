@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import yaml from 'js-yaml';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
@@ -48,7 +49,7 @@ async function build(client, input, {
         return { config, text, proxies: config.proxies, groups: config['proxy-groups'] };
     }
     if (client === 'singbox') {
-        const config = await new SingboxConfigBuilder(...args, false, undefined, undefined, version, includeAutoSelect).build();
+        const config = await new SingboxConfigBuilder(...args, undefined, undefined, undefined, version, includeAutoSelect).build();
         return { config, text: JSON.stringify(config), proxies: config.outbounds.filter(node => node.server),
             groups: config.outbounds.filter(node => node.outbounds) };
     }
@@ -809,6 +810,55 @@ describe('Clash base configuration and generated selectors', () => {
         });
         const redosResult = await build('clash', redosInput);
         expect(redosResult.groups.find(group => group.name === nodeName).use).toEqual(['other']);
+
+        const optionalRedosInput = yaml.dump({
+            proxies: [clashSS(`${'a'.repeat(28)}!`, 'opt.example', nodeName), safe],
+            'proxy-providers': { viaOpt: { ...baseProvider, 'dialer-proxy': 'OptDynamic' }, other: baseProvider },
+            'proxy-groups': [{ name: 'OptDynamic', type: 'select', 'include-all-proxies': true, filter: `${'a?'.repeat(16)}${'a'.repeat(16)}$` }]
+        });
+        const optionalRedosResult = await build('clash', optionalRedosInput);
+        expect(optionalRedosResult.groups.find(group => group.name === nodeName).use).toEqual(['other']);
+
+        const nestedOptionalInput = yaml.dump({
+            proxies: [clashSS(`${'a'.repeat(28)}!`, 'nested-opt.example', nodeName), safe],
+            'proxy-providers': { viaNestedOpt: { ...baseProvider, 'dialer-proxy': 'NestedOptDynamic' }, other: baseProvider },
+            'proxy-groups': [{ name: 'NestedOptDynamic', type: 'select', 'include-all-proxies': true, filter: '(a?)+$' }]
+        });
+        const nestedOptionalResult = await build('clash', nestedOptionalInput);
+        expect(nestedOptionalResult.groups.find(group => group.name === nodeName).use).toEqual(['other']);
+
+        const longNameInput = yaml.dump({
+            proxies: [clashSS('x'.repeat(300), 'long.example', nodeName), safe],
+            'proxy-providers': { viaLong: { ...baseProvider, 'dialer-proxy': 'LongDynamic' }, other: baseProvider },
+            'proxy-groups': [{ name: 'LongDynamic', type: 'select', 'include-all-proxies': true, filter: '^Safe$' }]
+        });
+        const longNameResult = await build('clash', longNameInput);
+        expect(longNameResult.groups.find(group => group.name === nodeName).use).toEqual(['other']);
+
+        for (const [label, filter] of [
+            ['poly', 'a*a*a*a*a*a*a*a*b'],
+            ['chained-alt', `${'(?:a|ab)'.repeat(12)}c`],
+            ['nested-alt', '((a|aa))+$'],
+            ['huge-repeat', 'a{0,100}b']
+        ]) {
+            const polyInput = yaml.dump({
+                proxies: [clashSS(`${'a'.repeat(120)}!`, `${label}.example`, nodeName), safe],
+                'proxy-providers': { viaPoly: { ...baseProvider, 'dialer-proxy': 'PolyDynamic' }, other: baseProvider },
+                'proxy-groups': [{ name: 'PolyDynamic', type: 'select', 'include-all-proxies': true, filter }]
+            });
+            const polyResult = await build('clash', polyInput);
+            expect(polyResult.groups.find(group => group.name === nodeName).use).toEqual(['other']);
+        }
+
+        for (const benignFilter of ['.*HK.*', '^.*(?:HK|香港).*$', '(?i)(?:HK|香港).*(?:IEPL|专线)']) {
+            const benignPatternResult = await build('clash', yaml.dump({
+                proxies: [clashSS('HK IEPL 01', 'hk.example'), clashSS('JP Relay', 'jp.example', 'HkDynamic')],
+                'proxy-providers': { viaHk: { ...baseProvider, 'dialer-proxy': 'HkDynamic' } },
+                'proxy-groups': [{ name: 'HkDynamic', type: 'select', 'include-all-proxies': true, filter: benignFilter }]
+            }));
+            expect(benignPatternResult.groups.find(group => group.name === nodeName).use).toEqual(['viaHk']);
+            expectAcyclic(benignPatternResult);
+        }
     });
 
     it('evaluates inline provider payload filters for dynamic groups and binds dynamic proxies directly to proxy vertices', async () => {
@@ -931,6 +981,131 @@ describe('Clash base configuration and generated selectors', () => {
         expect(isolated['rule-providers'].github.path).toBe('./ruleset/github.mrs');
         expect(isolated['rule-providers']['DNS: Private'].path).toBe('./ruleset/DNS_ Private.mrs');
         expect(isolated['rule-providers']['DNS: Private'].path).not.toContain(':');
+
+        const fileAndCaseBase = {
+            'rule-providers': {
+                localPrivate: { type: 'file', behavior: 'domain', format: 'mrs', path: './ruleset/Private.mrs' },
+                upperGithub: { ...customGithub, path: './RULESET/GITHUB.MRS' }
+            },
+            dns: { 'fake-ip-filter': ['rule-set:localPrivate', 'rule-set:upperGithub'] }
+        };
+        const { config: protectedPaths } = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: fileAndCaseBase, selectedRules: ['Github']
+        });
+        expect(protectedPaths['rule-providers'].localPrivate.path).toBe('./ruleset/Private.mrs');
+        expect(protectedPaths['rule-providers'].private.path).not.toBe('./ruleset/private.mrs');
+        expect(protectedPaths['rule-providers'].private.path.toLowerCase()).not.toBe('./ruleset/private.mrs');
+        expect(protectedPaths['rule-providers'].github.path).toBe('./ruleset/github.mrs');
+        expect(protectedPaths['rule-providers'].upperGithub.path.toLowerCase()).not.toBe('./ruleset/github.mrs');
+
+        const implicitUrl = 'https://custom.example/implicit-cache.mrs';
+        const implicitCachePath = `./rules/${createHash('md5').update(implicitUrl).digest('hex')}`;
+        const implicitCollisionBase = {
+            'rule-providers': {
+                localCached: { type: 'file', behavior: 'domain', format: 'mrs', path: implicitCachePath },
+                remoteImplicit: { type: 'http', behavior: 'domain', format: 'mrs', url: implicitUrl, interval: 86400 }
+            },
+            dns: { 'fake-ip-filter': ['rule-set:localCached', 'rule-set:remoteImplicit'] }
+        };
+        const { config: isolatedImplicit } = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: implicitCollisionBase, selectedRules: ['Github']
+        });
+        expect(isolatedImplicit['rule-providers'].localCached.path).toBe(implicitCachePath);
+        expect(isolatedImplicit['rule-providers'].remoteImplicit.path).toBe('./rules/remoteImplicit');
+
+        for (const absPath of [
+            `/etc/mihomo/rules/${createHash('md5').update(implicitUrl).digest('hex')}`,
+            `/rules/${createHash('md5').update(implicitUrl).digest('hex')}`,
+            `C:\\mihomo\\rules\\${createHash('md5').update(implicitUrl).digest('hex')}`
+        ]) {
+            const { config: isolatedAbs } = await build('clash', yaml.dump({ proxies: [entry] }), {
+                baseConfig: {
+                    'rule-providers': {
+                        localAbs: { type: 'file', behavior: 'domain', format: 'mrs', path: absPath },
+                        remoteImplicit: { type: 'http', behavior: 'domain', format: 'mrs', url: implicitUrl, interval: 86400 }
+                    },
+                    dns: { 'fake-ip-filter': ['rule-set:localAbs', 'rule-set:remoteImplicit'] }
+                },
+                selectedRules: ['Github']
+            });
+            expect(isolatedAbs['rule-providers'].localAbs.path).toBe(absPath);
+            expect(isolatedAbs['rule-providers'].remoteImplicit.path).toBe('./rules/remoteImplicit');
+        }
+
+        const { config: distinctAbs } = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: {
+                'rule-providers': {
+                    localAbs: { type: 'file', behavior: 'domain', format: 'mrs', path: '/etc/mihomo/local/rules/site.mrs' },
+                    remoteAbs: { type: 'http', behavior: 'domain', format: 'mrs', url: implicitUrl, path: '/etc/mihomo/cache/rules/site.mrs', interval: 86400 }
+                },
+                dns: { 'fake-ip-filter': ['rule-set:localAbs', 'rule-set:remoteAbs'] }
+            },
+            selectedRules: ['Github']
+        });
+        expect(distinctAbs['rule-providers'].localAbs.path).toBe('/etc/mihomo/local/rules/site.mrs');
+        expect(distinctAbs['rule-providers'].remoteAbs.path).toBe('/etc/mihomo/cache/rules/site.mrs');
+
+        const { config: crossHttpAlias } = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: {
+                'rule-providers': {
+                    localRel: { type: 'file', behavior: 'domain', format: 'mrs', path: './rules/shared.mrs' },
+                    existingAbsHttp: { type: 'http', behavior: 'domain', format: 'mrs', url: 'https://custom.example/other.mrs', path: '/etc/mihomo/rules/remote.mrs', interval: 86400 },
+                    remote: { type: 'http', behavior: 'domain', format: 'mrs', url: implicitUrl, path: './rules/shared.mrs', interval: 86400 }
+                },
+                dns: { 'fake-ip-filter': ['rule-set:localRel', 'rule-set:existingAbsHttp', 'rule-set:remote'] }
+            },
+            selectedRules: ['Github']
+        });
+        expect(crossHttpAlias['rule-providers'].existingAbsHttp.path).toBe('/etc/mihomo/rules/remote.mrs');
+        expect(crossHttpAlias['rule-providers'].remote.path).toBe('./rules/remote-2.mrs');
+    });
+
+    it('handles Mihomo fake-ip-filter-mode: rule without leaking blacklist entries and tracks RULE-SET providers', async () => {
+        const subRuleMode = yaml.dump({
+            proxies: [entry],
+            'rule-providers': { blocked: baseProvider },
+            dns: {
+                'fake-ip-filter-mode': 'rule',
+                'fake-ip-filter': ['RULE-SET,blocked,real-ip', 'DOMAIN-SUFFIX,lan,real-ip', 'MATCH,fake-ip']
+            }
+        });
+        const { config: fromDefault } = await build('clash', subRuleMode, { selectedRules: ['Github'] });
+        expect(fromDefault.dns['fake-ip-filter-mode']).toBe('rule');
+        expect(fromDefault.dns['fake-ip-filter']).toEqual(['DOMAIN-SUFFIX,lan,real-ip', 'MATCH,fake-ip']);
+        expect(fromDefault.dns['fake-ip-filter']).not.toContain('localhost');
+
+        const modeOnlySub = yaml.dump({ proxies: [entry], dns: { 'fake-ip-filter-mode': 'rule' } });
+        const { config: clearedFilter } = await build('clash', modeOnlySub, { selectedRules: ['Github'] });
+        expect(clearedFilter.dns['fake-ip-filter-mode']).toBe('rule');
+        expect(clearedFilter.dns['fake-ip-filter']).toEqual([]);
+
+        const nullFilterSub = yaml.dump({ proxies: [entry], dns: { 'fake-ip-filter-mode': 'rule', 'fake-ip-filter': null } });
+        const { config: clearedNullFilter } = await build('clash', nullFilterSub, { selectedRules: ['Github'] });
+        expect(clearedNullFilter.dns['fake-ip-filter-mode']).toBe('rule');
+        expect(clearedNullFilter.dns['fake-ip-filter']).toEqual([]);
+
+        const baseRuleMode = {
+            'rule-providers': { github: baseProvider },
+            dns: {
+                'fake-ip-filter-mode': 'rule',
+                'fake-ip-filter': ['RULE-SET,github,real-ip', 'MATCH,fake-ip']
+            }
+        };
+        const { config: retainedRuleSet } = await build('clash', yaml.dump({ proxies: [entry] }), {
+            baseConfig: baseRuleMode, selectedRules: ['Github']
+        });
+        expect(retainedRuleSet['rule-providers']['github-dns']).toEqual(baseProvider);
+        expect(retainedRuleSet.dns['fake-ip-filter']).toEqual(['RULE-SET,github-dns,real-ip', 'MATCH,fake-ip']);
+
+        const subOverrideRuleMode = yaml.dump({
+            proxies: [entry],
+            dns: { 'fake-ip-filter-mode': 'rule', 'fake-ip-filter': ['RULE-SET,github,real-ip', 'MATCH,fake-ip'] }
+        });
+        const { config: replacedRuleMode } = await build('clash', subOverrideRuleMode, {
+            baseConfig: baseRuleMode, selectedRules: ['Github']
+        });
+        expect(replacedRuleMode['rule-providers']).not.toHaveProperty('github-dns');
+        expect(replacedRuleMode.dns['fake-ip-filter']).toEqual(['RULE-SET,github,real-ip', 'MATCH,fake-ip']);
     });
 
     it('drops only pasted DNS matchers referring to blocked rule providers', async () => {

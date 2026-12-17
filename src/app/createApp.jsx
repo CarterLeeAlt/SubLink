@@ -21,7 +21,7 @@ import { normalizeRuntime } from '../runtime/runtimeConfig.js';
 import { PREDEFINED_RULE_SETS, UNIFIED_RULES, SING_BOX_CONFIG, SING_BOX_CONFIG_V1_11, generateSubconverterConfig, normalizeCustomRules } from '../config/index.js';
 
 const DEFAULT_USER_AGENT = 'curl/7.74.0';
-const VALID_SELECTED_RULE_NAMES = new Set([...UNIFIED_RULES.map(rule => rule.name), 'Private']);
+const VALID_SELECTED_RULE_NAMES = new Set([...UNIFIED_RULES.map(rule => rule.name), 'Private', 'Bilibili']);
 const SHORT_LINK_ROUTES = { b: 'singbox', c: 'clash', x: 'xray', s: 'surge' };
 const XRAY_PROXY_URI = /^(ss|ssr|vmess|vless|trojan|hysteria|hysteria2|hy2|tuic|anytls|socks[45]?|wireguard|https?):\/\/\S/i;
 

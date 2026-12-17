@@ -66,23 +66,29 @@ export function getClashProviderDialers(provider) {
 
 const MAX_MIHOMO_FILTER_LENGTH = 512;
 const MAX_MIHOMO_FILTER_QUANTIFIERS = 8;
+const MAX_MIHOMO_FILTER_INPUT_LENGTH = 128;
+const MAX_MIHOMO_FILTER_BRANCH_BUDGET = 2048;
+const MAX_MIHOMO_FILTER_BOUNDED_REPEAT = 32;
 
 function isSafeRegExpBody(body) {
     if (body.length > MAX_MIHOMO_FILTER_LENGTH) return false;
-    const frames = [{ hasQuantifier: false, hasAlternation: false }];
+    const frames = [{ hasQuantifier: false, hasAlternation: false, currentBranch: 1, maxBranch: 0 }];
     let inCharClass = false;
     let quantifiers = 0;
     let lastToken = 'none'; // 'none' | 'atom' | 'group' | 'quantifier'
     let lastGroup = null;
 
-    const consumeQuantifier = (repeats) => {
+    const exceedsBudget = (frame) => (frame.maxBranch + frame.currentBranch) > MAX_MIHOMO_FILTER_BRANCH_BUDGET;
+
+    const consumeQuantifier = (repeats, branchMultiplier) => {
         if (lastToken === 'quantifier' || lastToken === 'none') return false;
-        if (repeats) {
-            quantifiers += 1;
-            if (quantifiers > MAX_MIHOMO_FILTER_QUANTIFIERS) return false;
-            if (lastToken === 'group' && (lastGroup?.hasQuantifier || lastGroup?.hasAlternation)) return false;
-            frames.at(-1).hasQuantifier = true;
-        }
+        quantifiers += 1;
+        if (quantifiers > MAX_MIHOMO_FILTER_QUANTIFIERS) return false;
+        if (repeats && lastToken === 'group' && (lastGroup?.hasQuantifier || lastGroup?.hasAlternation)) return false;
+        const frame = frames.at(-1);
+        frame.hasQuantifier = true;
+        frame.currentBranch *= branchMultiplier;
+        if (exceedsBudget(frame)) return false;
         lastToken = 'quantifier';
         lastGroup = null;
         return true;
@@ -119,7 +125,7 @@ function isSafeRegExpBody(body) {
                 if (body[i + 2] !== ':') return false;
                 i += 2;
             }
-            frames.push({ hasQuantifier: false, hasAlternation: false });
+            frames.push({ hasQuantifier: false, hasAlternation: false, currentBranch: 1, maxBranch: 0 });
             lastToken = 'none';
             lastGroup = null;
             continue;
@@ -127,24 +133,32 @@ function isSafeRegExpBody(body) {
         if (ch === ')') {
             if (frames.length <= 1) return false;
             const closed = frames.pop();
-            if (closed.hasQuantifier) frames.at(-1).hasQuantifier = true;
+            const parent = frames.at(-1);
+            if (closed.hasQuantifier) parent.hasQuantifier = true;
+            if (closed.hasAlternation) parent.hasAlternation = true;
+            parent.currentBranch *= (closed.maxBranch + closed.currentBranch);
+            if (exceedsBudget(parent)) return false;
             lastToken = 'group';
             lastGroup = closed;
             continue;
         }
         if (ch === '|') {
-            frames.at(-1).hasAlternation = true;
+            const frame = frames.at(-1);
+            frame.hasAlternation = true;
+            frame.maxBranch += frame.currentBranch;
+            frame.currentBranch = 1;
+            if (exceedsBudget(frame)) return false;
             lastToken = 'none';
             lastGroup = null;
             continue;
         }
         if (ch === '*' || ch === '+') {
-            if (!consumeQuantifier(true)) return false;
+            if (!consumeQuantifier(true, MAX_MIHOMO_FILTER_INPUT_LENGTH + 1)) return false;
             if (body[i + 1] === '?') i += 1;
             continue;
         }
         if (ch === '?') {
-            if (!consumeQuantifier(false)) return false;
+            if (!consumeQuantifier(false, 2)) return false;
             if (body[i + 1] === '?') i += 1;
             continue;
         }
@@ -153,7 +167,13 @@ function isSafeRegExpBody(body) {
             if (match) {
                 const min = Number(match[1]);
                 const max = match[2] === undefined ? min : (match[2] === '' ? Infinity : Number(match[2]));
-                if (!consumeQuantifier(max > 1)) return false;
+                if (min > MAX_MIHOMO_FILTER_BOUNDED_REPEAT || (max !== Infinity && (max < min || max > MAX_MIHOMO_FILTER_BOUNDED_REPEAT))) {
+                    return false;
+                }
+                const multiplier = max === Infinity
+                    ? MAX_MIHOMO_FILTER_INPUT_LENGTH + 1
+                    : Math.min(max - min + 1, MAX_MIHOMO_FILTER_INPUT_LENGTH + 1);
+                if (!consumeQuantifier(max > 1, multiplier)) return false;
                 i += match[0].length - 1;
                 if (body[i + 1] === '?') i += 1;
                 continue;
@@ -165,15 +185,204 @@ function isSafeRegExpBody(body) {
     return !inCharClass && frames.length === 1;
 }
 
+function splitTopLevelBranches(body) {
+    const branches = [];
+    let start = 0;
+    let depth = 0;
+    let inCharClass = false;
+    for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (ch === '\\') {
+            if (i + 1 >= body.length) return null;
+            i += 1;
+            continue;
+        }
+        if (inCharClass) {
+            if (ch === ']') inCharClass = false;
+            continue;
+        }
+        if (ch === '[') {
+            inCharClass = true;
+            continue;
+        }
+        if (ch === '(') {
+            depth += 1;
+            continue;
+        }
+        if (ch === ')') {
+            if (depth === 0) return null;
+            depth -= 1;
+            continue;
+        }
+        if (ch === '|' && depth === 0) {
+            branches.push(body.slice(start, i));
+            start = i + 1;
+        }
+    }
+    if (inCharClass || depth !== 0) return null;
+    branches.push(body.slice(start));
+    return branches;
+}
+
+function tokenizeTopLevelBranch(branch) {
+    const tokens = [];
+    for (let i = 0; i < branch.length; i++) {
+        const ch = branch[i];
+        if (ch === '\\') {
+            if (i + 1 >= branch.length) return null;
+            tokens.push({ raw: branch.slice(i, i + 2), kind: 'escape' });
+            i += 1;
+            continue;
+        }
+        if (ch === '[') {
+            let j = i + 1;
+            while (j < branch.length) {
+                if (branch[j] === '\\') j += 2;
+                else if (branch[j] === ']') break;
+                else j += 1;
+            }
+            if (j >= branch.length) return null;
+            tokens.push({ raw: branch.slice(i, j + 1), kind: 'charClass' });
+            i = j;
+            continue;
+        }
+        if (ch === '(') {
+            let depth = 1;
+            let inCharClass = false;
+            let j = i + 1;
+            while (j < branch.length && depth > 0) {
+                const inner = branch[j];
+                if (inner === '\\') j += 2;
+                else if (inCharClass) {
+                    if (inner === ']') inCharClass = false;
+                    j += 1;
+                } else if (inner === '[') {
+                    inCharClass = true;
+                    j += 1;
+                } else if (inner === '(') {
+                    depth += 1;
+                    j += 1;
+                } else if (inner === ')') {
+                    depth -= 1;
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            if (depth !== 0) return null;
+            tokens.push({ raw: branch.slice(i, j), kind: 'group' });
+            i = j - 1;
+            continue;
+        }
+        if (ch === '.') {
+            tokens.push({ raw: ch, kind: 'dot' });
+            continue;
+        }
+        if (ch === '*' || ch === '+' || ch === '?') {
+            tokens.push({ raw: ch, kind: 'quantifier' });
+            continue;
+        }
+        if (ch === '{') {
+            const match = /^\{(\d+)(?:,(\d*))?\}/.exec(branch.slice(i));
+            if (match) {
+                tokens.push({ raw: match[0], kind: 'quantifier' });
+                i += match[0].length - 1;
+                continue;
+            }
+        }
+        if (ch === '^') {
+            tokens.push({ raw: ch, kind: 'caret' });
+            continue;
+        }
+        if (ch === '$') {
+            tokens.push({ raw: ch, kind: 'dollar' });
+            continue;
+        }
+        tokens.push({ raw: ch, kind: 'char' });
+    }
+    return tokens;
+}
+
+function stripRedundantOuterWildcards(body) {
+    // Strip redundant outer .* / .*? wrappers on top-level branches so common filters like .*HK.* stay linear.
+    const branches = splitTopLevelBranches(body);
+    if (!branches) return { body, simplified: false };
+    let simplified = false;
+    const strippedBranches = branches.map(branch => {
+        const tokens = tokenizeTopLevelBranch(branch);
+        if (!tokens) return branch;
+        let start = 0;
+        let end = tokens.length;
+        const leadingWildcardLen = (index) => {
+            if (tokens[index]?.kind !== 'dot' || tokens[index + 1]?.raw !== '*') return 0;
+            const len = tokens[index + 2]?.raw === '?' ? 3 : 2;
+            if (tokens[index + len]?.kind === 'quantifier') return 0;
+            return len;
+        };
+        const trailingWildcardLen = (limit) => {
+            if (limit >= 3 && tokens[limit - 3]?.kind === 'dot' && tokens[limit - 2]?.raw === '*' && tokens[limit - 1]?.raw === '?') {
+                return 3;
+            }
+            if (limit >= 2 && tokens[limit - 2]?.kind === 'dot' && tokens[limit - 1]?.raw === '*') {
+                return 2;
+            }
+            return 0;
+        };
+
+        if (tokens[start]?.kind === 'caret') {
+            const len = leadingWildcardLen(start + 1);
+            if (len > 0) {
+                let next = start + 1 + len;
+                let extra;
+                while ((extra = leadingWildcardLen(next)) > 0) next += extra;
+                if (!tokens.slice(next, end).some(token => token.kind === 'caret')) {
+                    start = next;
+                    simplified = true;
+                }
+            }
+        } else {
+            let len;
+            while ((len = leadingWildcardLen(start)) > 0) {
+                start += len;
+                simplified = true;
+            }
+        }
+
+        if (end > start && tokens[end - 1]?.kind === 'dollar') {
+            const len = trailingWildcardLen(end - 1);
+            if (len > 0 && end - 1 - len >= start) {
+                let prev = end - 1 - len;
+                let extra;
+                while ((extra = trailingWildcardLen(prev)) > 0 && prev - extra >= start) prev -= extra;
+                if (!tokens.slice(start, prev).some(token => token.kind === 'dollar')) {
+                    end = prev;
+                    simplified = true;
+                }
+            }
+        } else {
+            let len;
+            while ((len = trailingWildcardLen(end)) > 0 && end - len >= start) {
+                end -= len;
+                simplified = true;
+            }
+        }
+
+        return tokens.slice(start, end).map(token => token.raw).join('');
+    });
+    return { body: strippedBranches.join('|'), simplified };
+}
+
 function compileMihomoFilterPatterns(raw) {
     if (!hasNonEmptyString(raw)) return [];
     return raw.split('`').filter(Boolean).map(pattern => {
         const flagMatch = /^\(\?([ims]+)\)/.exec(pattern);
         const flags = flagMatch ? [...new Set(flagMatch[1])].join('') : '';
-        const body = flagMatch ? pattern.slice(flagMatch[0].length) : pattern;
+        const rawBody = flagMatch ? pattern.slice(flagMatch[0].length) : pattern;
+        if (rawBody.length > MAX_MIHOMO_FILTER_LENGTH) return null;
+        const { body, simplified } = stripRedundantOuterWildcards(rawBody);
         if (!isSafeRegExpBody(body)) return null;
         try {
-            return new RegExp(body, flags);
+            return { regex: new RegExp(body, flags), singleLineOnly: simplified && !flags.includes('s') };
         } catch {
             return null;
         }
@@ -191,6 +400,8 @@ function getMihomoAdapterTypeName(type) {
     return MIHOMO_ADAPTER_TYPE_NAMES[normalized] ?? normalized;
 }
 
+const LINE_TERMINATOR = /[\r\n\u2028\u2029]/;
+
 function createMihomoGroupMatcher(group) {
     const excludedTypes = new Set(hasNonEmptyString(group?.['exclude-type'])
         ? group['exclude-type'].split('|').map(type => type.trim().toLowerCase()).filter(Boolean)
@@ -198,11 +409,17 @@ function createMihomoGroupMatcher(group) {
     const filters = compileMihomoFilterPatterns(group?.filter);
     const excludeFilters = compileMihomoFilterPatterns(group?.['exclude-filter']);
     const hasCriteria = excludedTypes.size > 0 || filters.length > 0 || excludeFilters.length > 0;
+    const testPattern = (entry, name, conservativeFallback) => {
+        if (entry === null) return conservativeFallback;
+        if (entry.singleLineOnly && LINE_TERMINATOR.test(name)) return conservativeFallback;
+        return entry.regex.test(name);
+    };
     const matches = proxy => {
         if (!hasNonEmptyString(proxy?.name)) return false;
         if (excludedTypes.size > 0 && excludedTypes.has(getMihomoAdapterTypeName(proxy.type))) return false;
-        if (filters.length > 0 && !filters.some(regex => regex === null || regex.test(proxy.name))) return false;
-        if (excludeFilters.length > 0 && excludeFilters.some(regex => regex !== null && regex.test(proxy.name))) return false;
+        if (proxy.name.length > MAX_MIHOMO_FILTER_INPUT_LENGTH) return true;
+        if (filters.length > 0 && !filters.some(entry => testPattern(entry, proxy.name, true))) return false;
+        if (excludeFilters.length > 0 && excludeFilters.some(entry => testPattern(entry, proxy.name, false))) return false;
         return true;
     };
     return { hasCriteria, matches };
@@ -311,6 +528,32 @@ function getClashDnsRuleSetNames(key) {
     return parseClashDnsPolicyKey(key).matches.filter(match => match.isRuleSet).map(match => match.name);
 }
 
+function normalizeFakeIpFilterMode(mode) {
+    return typeof mode === 'string' && mode.trim() ? mode.trim().toLowerCase() : 'blacklist';
+}
+
+export function getClashFakeIpFilterMergeState(existingDns, incomingDns) {
+    const existingMode = normalizeFakeIpFilterMode(existingDns?.['fake-ip-filter-mode']);
+    const incomingHasMode = isConfigMapping(incomingDns) && Object.hasOwn(incomingDns, 'fake-ip-filter-mode');
+    const effectiveMode = incomingHasMode ? normalizeFakeIpFilterMode(incomingDns['fake-ip-filter-mode']) : existingMode;
+    const modeChanged = incomingHasMode && effectiveMode !== existingMode;
+    return {
+        existingMode,
+        effectiveMode,
+        modeChanged,
+        replaceFilter: modeChanged || effectiveMode === 'rule'
+    };
+}
+
+function parseClashRuleModeRuleSet(entry) {
+    if (typeof entry !== 'string') return null;
+    const parts = entry.split(',');
+    if (parts.length < 3 || parts[0].trim().toUpperCase() !== 'RULE-SET') return null;
+    const name = parts[1].trim();
+    if (!name) return null;
+    return { name, rest: parts.slice(2).join(',') };
+}
+
 export function getClashDnsRuleSetReferences(dns) {
     const references = new Map();
     for (const field of CLASH_DNS_POLICY_FIELDS) {
@@ -322,9 +565,17 @@ export function getClashDnsRuleSetReferences(dns) {
     }
     const filter = dns?.[CLASH_DNS_FILTER_FIELD];
     if (Array.isArray(filter)) {
-        references.set(CLASH_DNS_FILTER_FIELD, new Map(filter
-            .filter(key => typeof key === 'string' && ruleSetPrefix.test(key.trim()))
-            .map(key => [key, getClashDnsRuleSetNames(key)])));
+        const filterRefs = new Map();
+        for (const key of filter) {
+            if (typeof key !== 'string') continue;
+            if (ruleSetPrefix.test(key.trim())) {
+                filterRefs.set(key, getClashDnsRuleSetNames(key));
+            } else {
+                const ruleSetEntry = parseClashRuleModeRuleSet(key);
+                if (ruleSetEntry) filterRefs.set(key, [ruleSetEntry.name]);
+            }
+        }
+        references.set(CLASH_DNS_FILTER_FIELD, filterRefs);
     }
     return references;
 }
@@ -354,9 +605,14 @@ export function mapClashDnsRuleSets(dns, resolveRuleSet) {
     }
     const filter = dns[CLASH_DNS_FILTER_FIELD];
     if (Array.isArray(filter)) {
-        result[CLASH_DNS_FILTER_FIELD] = [...new Set(filter.map(key =>
-            typeof key === 'string' && ruleSetPrefix.test(key.trim()) ? mapKey(CLASH_DNS_FILTER_FIELD, key) : key)
-            .filter(key => key !== undefined))];
+        result[CLASH_DNS_FILTER_FIELD] = [...new Set(filter.map(key => {
+            if (typeof key !== 'string') return key;
+            if (ruleSetPrefix.test(key.trim())) return mapKey(CLASH_DNS_FILTER_FIELD, key);
+            const ruleSetEntry = parseClashRuleModeRuleSet(key);
+            if (!ruleSetEntry) return key;
+            const resolved = resolveRuleSet(ruleSetEntry.name, key, CLASH_DNS_FILTER_FIELD);
+            return resolved === undefined ? undefined : `RULE-SET,${resolved},${ruleSetEntry.rest}`;
+        }).filter(key => key !== undefined))];
     }
     return result;
 }

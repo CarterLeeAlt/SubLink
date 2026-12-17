@@ -69,6 +69,7 @@ export const formLogicFn = () => {
             selectedPredefinedRule: 'balanced',
             customRules: [],
             customRulesValid: true,
+            subconverterTarget: 'clash',
             subconverterCopied: false,
             groupByCountry: false,
             includeAutoSelect: false,
@@ -132,6 +133,7 @@ export const formLogicFn = () => {
                 this.customUA = localStorage.getItem('userAgent') || '';
                 this.configEditor = localStorage.getItem('configEditor') || '';
                 this.configType = localStorage.getItem('configType') || 'singbox';
+                this.subconverterTarget = localStorage.getItem('subconverterTarget') === 'surge' ? 'surge' : 'clash';
                 const initialUrlParams = new URLSearchParams(window.location.search);
                 this.currentConfigId = initialUrlParams.get('configId') || '';
 
@@ -174,6 +176,7 @@ export const formLogicFn = () => {
                     this.cancelPendingConfigSave();
                     this.resetConfigValidation();
                 });
+                this.$watch('subconverterTarget', val => localStorage.setItem('subconverterTarget', val === 'surge' ? 'surge' : 'clash'));
                 this.$watch('accordionSections', val => localStorage.setItem('accordionSections', JSON.stringify(val)), { deep: true });
             },
 
@@ -213,6 +216,10 @@ export const formLogicFn = () => {
 
                 if (this.groupByCountry) {
                     params.append('group_by_country', 'true');
+                }
+
+                if (this.subconverterTarget === 'surge') {
+                    params.append('target', 'surge');
                 }
 
                 params.append('lang', window.APP_LANG || 'zh-CN');
@@ -612,8 +619,14 @@ export const formLogicFn = () => {
                 const selection = params.get('selectedRules');
                 const selectedRules = readJsonArray(selection, null);
                 if (selectedRules) {
+                    const availableRules = Array.isArray(window.PREDEFINED_RULE_SETS?.comprehensive)
+                        ? new Set(window.PREDEFINED_RULE_SETS.comprehensive)
+                        : null;
                     this.selectedPredefinedRule = 'custom';
-                    this.selectedRules = selectedRules;
+                    // Drop removed legacy built-in names (e.g. Private, Bilibili) when restoring old links.
+                    this.selectedRules = availableRules
+                        ? [...new Set(selectedRules.filter(name => typeof name === 'string' && availableRules.has(name)))]
+                        : selectedRules;
                 } else {
                     this.selectedPredefinedRule = Object.hasOwn(window.PREDEFINED_RULE_SETS, selection) ? selection : 'balanced';
                     this.applyPredefinedRule();
@@ -637,7 +650,7 @@ export const formLogicFn = () => {
                 this.currentConfigId = params.get('configId') || '';
                 this.updateConfigIdInUrl(this.currentConfigId || null);
 
-                this.showAdvanced = this.selectedPredefinedRule !== 'minimal' || customRules.length > 0 ||
+                this.showAdvanced = this.selectedPredefinedRule !== 'balanced' || customRules.length > 0 ||
                     this.groupByCountry || this.includeAutoSelect || this.enableClashUI ||
                     Boolean(this.customUA || this.currentConfigId);
             }

@@ -97,6 +97,33 @@ describe('general settings', () => {
     expect(settingsState(data)).toEqual([false, false, false]);
     expect(data.selectedPredefinedRule).toBe('balanced');
     expect(data.selectedRules).toEqual(PREDEFINED_RULE_SETS.balanced);
+    expect(data.showAdvanced).toBe(false);
+
+    data.populateFormFromUrl(new URL('https://sublink.example/clash?selectedRules=minimal'));
+    expect(data.selectedPredefinedRule).toBe('minimal');
+    expect(data.showAdvanced).toBe(true);
+  });
+
+  it('switches Subconverter target between Clash (default) and Surge and strips legacy removed rules on restore', () => {
+    const data = createFormData();
+    data.init();
+    expect(data.subconverterTarget).toBe('clash');
+    expect(new URL(data.getSubconverterUrl()).searchParams.has('target')).toBe(false);
+
+    data.subconverterTarget = 'surge';
+    expect(new URL(data.getSubconverterUrl()).searchParams.get('target')).toBe('surge');
+
+    const restoredSurge = createFormData({ subconverterTarget: 'surge' });
+    restoredSurge.init();
+    expect(restoredSurge.subconverterTarget).toBe('surge');
+
+    const restoredInvalid = createFormData({ subconverterTarget: 'other' });
+    restoredInvalid.init();
+    expect(restoredInvalid.subconverterTarget).toBe('clash');
+
+    data.populateFormFromUrl(new URL('https://sublink.example/clash?selectedRules=%5B%22Private%22%2C%22Bilibili%22%2C%22Location%3ACN%22%2C%22Location%3ACN%22%5D'));
+    expect(data.selectedPredefinedRule).toBe('custom');
+    expect(data.selectedRules).toEqual(['Location:CN']);
     expect(data.showAdvanced).toBe(true);
   });
 

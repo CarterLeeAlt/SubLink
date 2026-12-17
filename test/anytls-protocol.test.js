@@ -302,5 +302,5 @@ it('allows filtered proxies named like system selectors and rejects broken clash
             { type: 'shadowsocks', tag: 'Keep', server: '1.2.3.6', server_port: 8388, method: 'aes-128-gcm', password: 'pw' },
         ]
     });
-    await expect(new SingboxConfigBuilder(uiInput, 'minimal', [], null, 'en-US', 'test', false, false, undefined, undefined, '1.11').build()).rejects.toThrow(/Clash API UI download detours through filtered outbound "TLS"/);
+    await expect(new SingboxConfigBuilder(uiInput, 'minimal', [], null, 'en-US', 'test', false, undefined, undefined, undefined, '1.11').build()).rejects.toThrow(/Clash API UI download detours through filtered outbound "TLS"/);
 });

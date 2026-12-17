@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import yaml from 'js-yaml';
 import { CLASH_CONFIG, generateClashRuleSets, getOutbounds, normalizeCustomRules, DIRECT_DEFAULT_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry, buildCountryNameFilter, normalizeHysteria2PortRanges } from '../utils.js';
 import { addProxyWithDedup, durationSeconds } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
-import { emitClashRules, getClashDnsRuleSetReferences, getClashDynamicMemberTargets, getClashProviderDialers, hasUsableClashProvider, isConfigMapping, isValidClashProxy, mapClashDnsRuleSets, pruneClashNameserverPolicy, rewriteClashProviderDialers, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
+import { emitClashRules, getClashDnsRuleSetReferences, getClashDynamicMemberTargets, getClashFakeIpFilterMergeState, getClashProviderDialers, hasUsableClashProvider, isConfigMapping, isValidClashProxy, mapClashDnsRuleSets, pruneClashNameserverPolicy, rewriteClashProviderDialers, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
 import { addCycleFreeMembers, findGroupByName, normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { hasSurgeDynamicMembers } from '../parsers/subscription/subscriptionContentParser.js';
 import { InvalidConfigError } from '../services/errors.js';
@@ -49,6 +50,16 @@ function sanitizeRuleProviderFilename(name) {
         return cleaned ? `${cleaned}_` : 'rule-provider';
     }
     return cleaned;
+}
+
+function getClashHttpRuleProviderPath(provider) {
+    if (provider?.type !== 'http') return null;
+    if (typeof provider.path === 'string' && provider.path.trim()) return provider.path;
+    if (typeof provider.url === 'string' && provider.url) {
+        // Mihomo stores path-less HTTP rule-providers under <HomeDir>/rules/<md5(url)>.
+        return `./rules/${createHash('md5').update(provider.url).digest('hex')}`;
+    }
+    return null;
 }
 
 function hasMihomoDynamicMembers(group, { hasProxies = true, hasProviders = true } = {}) {
@@ -196,14 +207,18 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         if (Object.hasOwn(overrides, 'dns')) {
             const incomingDns = overrides.dns;
             if (!isConfigMapping(incomingDns)) this.baseDnsReferences.clear();
-            else for (const [field, references] of this.baseDnsReferences) {
-                if (!Object.hasOwn(incomingDns, field)) continue;
-                const incoming = incomingDns[field];
-                if (field === 'fake-ip-filter' && Array.isArray(incoming)) continue;
-                if (field === 'nameserver-policy' && (isConfigMapping(incoming) || incoming === null)) {
-                    for (const key of Object.keys(incoming ?? {})) references.delete(key);
-                } else {
-                    references.clear();
+            else {
+                const { modeChanged, replaceFilter } = getClashFakeIpFilterMergeState(this.config.dns, incomingDns);
+                if (modeChanged) this.baseDnsReferences.get('fake-ip-filter')?.clear();
+                for (const [field, references] of this.baseDnsReferences) {
+                    if (!Object.hasOwn(incomingDns, field)) continue;
+                    const incoming = incomingDns[field];
+                    if (field === 'fake-ip-filter' && Array.isArray(incoming) && !replaceFilter) continue;
+                    if (field === 'nameserver-policy' && (isConfigMapping(incoming) || incoming === null)) {
+                        for (const key of Object.keys(incoming ?? {})) references.delete(key);
+                    } else {
+                        references.clear();
+                    }
                 }
             }
         }
@@ -1072,13 +1087,87 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         if (!isConfigMapping(dns) || this.baseDnsReferences.size === 0) return;
 
         const providers = this.config['rule-providers'];
-        const usedHttpPaths = new Set(Object.values(providers)
-            .filter(provider => provider?.type === 'http' && typeof provider.path === 'string' && provider.path.trim())
-            .map(provider => normalizeRuleProviderPath(provider.path)));
+        const pathKey = rawPath => normalizeRuleProviderPath(rawPath).toLowerCase();
+        const allocateIsolatedHttpPath = (rawPath, preferredName, isPathUsed) => {
+            const normalizedPath = normalizeRuleProviderPath(rawPath);
+            const slash = normalizedPath.lastIndexOf('/');
+            const isAbsolute = normalizedPath.startsWith('/') || /^[a-z]:\//i.test(normalizedPath);
+            const dir = slash >= 0
+                ? `${isAbsolute ? '' : './'}${normalizedPath.slice(0, slash + 1)}`
+                : './ruleset/';
+            const file = slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
+            const dot = file.lastIndexOf('.');
+            const ext = dot > 0 ? file.slice(dot) : '';
+            const safeBase = sanitizeRuleProviderFilename(preferredName);
+            let isolatedPath = `${dir}${safeBase}${ext}`;
+            for (let suffix = 2; isPathUsed(isolatedPath); suffix++) {
+                isolatedPath = `${dir}${safeBase}-${suffix}${ext}`;
+            }
+            return isolatedPath;
+        };
+
         const reservedNames = new Set([...Object.keys(providers), ...Object.keys(this.baseRuleProviders)]);
         for (const references of getClashDnsRuleSetReferences(dns).values()) {
             for (const names of references.values()) names.forEach(name => reservedNames.add(name));
         }
+
+        // Track exact paths separately from cross-kind (absolute vs relative) suffix aliases so two distinct absolute paths never collide.
+        const usedExactPaths = new Set();
+        const usedRelativePaths = new Set();
+        const usedAbsoluteSuffixes = new Set();
+        const describePath = (rawPath) => {
+            const key = pathKey(rawPath);
+            const isPosixAbsolute = key.startsWith('/');
+            const isWindowsAbsolute = /^[a-z]:\//.test(key);
+            if (!isPosixAbsolute && !isWindowsAbsolute) return { key, isAbsolute: false, suffixes: [] };
+            const segments = key.replace(/^\/+/, '').split('/').filter(Boolean);
+            const startIndex = isWindowsAbsolute ? 1 : 0;
+            const suffixes = [];
+            for (let i = startIndex; i < segments.length; i++) {
+                suffixes.push(segments.slice(i).join('/'));
+            }
+            return { key, isAbsolute: true, suffixes };
+        };
+        const collidesWithUsedPath = (rawPath) => {
+            const { key, isAbsolute, suffixes } = describePath(rawPath);
+            if (usedExactPaths.has(key)) return true;
+            return isAbsolute
+                ? suffixes.some(suffix => usedRelativePaths.has(suffix))
+                : usedAbsoluteSuffixes.has(key);
+        };
+        const recordUsedPath = (rawPath) => {
+            const { key, isAbsolute, suffixes } = describePath(rawPath);
+            usedExactPaths.add(key);
+            if (isAbsolute) {
+                for (const suffix of suffixes) usedAbsoluteSuffixes.add(suffix);
+            } else {
+                usedRelativePaths.add(key);
+            }
+        };
+        for (const [field, references] of getClashDnsRuleSetReferences(dns)) {
+            const baseKeys = this.baseDnsReferences.get(field);
+            if (!baseKeys) continue;
+            for (const [key, names] of references) {
+                if (!baseKeys.has(key)) continue;
+                for (const name of names) {
+                    const baseProvider = Object.hasOwn(this.baseRuleProviders, name) ? this.baseRuleProviders[name] : null;
+                    if (baseProvider?.type === 'file' && typeof baseProvider.path === 'string' && baseProvider.path.trim()) {
+                        recordUsedPath(baseProvider.path);
+                    }
+                }
+            }
+        }
+
+        for (const [name, provider] of Object.entries(providers)) {
+            const effectivePath = getClashHttpRuleProviderPath(provider);
+            if (!effectivePath) continue;
+            if (collidesWithUsedPath(effectivePath)) {
+                // Move the generated HTTP cache path instead of altering a user's on-disk type:file path.
+                provider.path = allocateIsolatedHttpPath(effectivePath, name, collidesWithUsedPath);
+            }
+            recordUsedPath(provider.path || effectivePath);
+        }
+
         const resolvedNames = new Map();
         this.config.dns = mapClashDnsRuleSets(dns, (name, key, field) => {
             if (!this.baseDnsReferences.get(field)?.has(key) || !Object.hasOwn(this.baseRuleProviders, name)) return name;
@@ -1097,25 +1186,13 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                 reservedNames.add(resolvedName);
             }
             const providerCopy = deepCopy(baseProvider);
-            if (providerCopy.type === 'http' && typeof providerCopy.path === 'string' && providerCopy.path.trim()) {
-                const normalizedPath = normalizeRuleProviderPath(providerCopy.path);
-                if (usedHttpPaths.has(normalizedPath)) {
-                    // Mihomo reads and writes HTTP rule-provider cache at `path`, so distinct URLs cannot share one path.
-                    const slash = normalizedPath.lastIndexOf('/');
-                    const dir = slash >= 0
-                        ? `${normalizedPath.startsWith('/') ? '' : './'}${normalizedPath.slice(0, slash + 1)}`
-                        : './ruleset/';
-                    const file = slash >= 0 ? normalizedPath.slice(slash + 1) : normalizedPath;
-                    const dot = file.lastIndexOf('.');
-                    const ext = dot > 0 ? file.slice(dot) : '';
-                    const safeBase = sanitizeRuleProviderFilename(resolvedName);
-                    let isolatedPath = `${dir}${safeBase}${ext}`;
-                    for (let suffix = 2; usedHttpPaths.has(normalizeRuleProviderPath(isolatedPath)); suffix++) {
-                        isolatedPath = `${dir}${safeBase}-${suffix}${ext}`;
-                    }
-                    providerCopy.path = isolatedPath;
+            const effectivePath = getClashHttpRuleProviderPath(providerCopy);
+            if (effectivePath) {
+                if (collidesWithUsedPath(effectivePath)) {
+                    // Mihomo reads and writes HTTP rule-provider cache at explicit or implicit ./rules/<md5(url)>.
+                    providerCopy.path = allocateIsolatedHttpPath(effectivePath, resolvedName, collidesWithUsedPath);
                 }
-                usedHttpPaths.add(normalizeRuleProviderPath(providerCopy.path));
+                recordUsedPath(providerCopy.path || effectivePath);
             }
             Object.defineProperty(providers, resolvedName, { value: providerCopy, enumerable: true });
             resolvedNames.set(name, resolvedName);

@@ -105,7 +105,7 @@ export const UNIFIED_RULES = [
 	},
 	{
 		name: 'Streaming',
-		site_rules: ['netflix', 'disney', 'hbo', 'amazon', 'bahamut'],
+		site_rules: ['netflix', 'disney', 'hbo', 'primevideo', 'bahamut'],
 		ip_rules: []
 	},
 	{

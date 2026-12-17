@@ -66,9 +66,12 @@ describe('rule selection and translations', () => {
         expect(messages.enableClashUITip).toMatch(/Dashboard/);
         expect(messages.enableClashUITip).toMatch(/9090/);
         expect(messages.externalControllerPlaceholder).toContain('0.0.0.0:9090');
+        expect(messages.customRuleSrcIPCIDRTooltip).toContain('SRC-IP');
+        expect(messages.customRuleSrcIPCIDRTooltip).toContain('CIDR');
+        expect(messages.customRuleSrcIPCIDRTooltip).not.toContain('/32');
         expect(messages.customRuleProtocolPlaceholder).toContain('quic,http,ssh');
         expect(messages.customRuleProtocolPlaceholder).not.toContain('dns');
-        for (const term of ['sing-box', 'Surge', 'HTTP', 'HTTPS', 'QUIC', 'Clash']) {
+        for (const term of ['sing-box', 'Surge', 'HTTP', 'HTTPS', 'QUIC', 'Clash', 'ssh']) {
             expect(messages.customRuleProtocolTooltip).toContain(term);
         }
     });
@@ -88,6 +91,14 @@ describe('rule selection and translations', () => {
         expect(omitted).toBe(await request('balanced'));
         expect(omitted).toBe(await request(''));
         expect(empty).toBe(await request('["Private"]'));
+        expect(empty).toBe(await request('["Bilibili"]'));
+        expect(empty).toBe(await request('["Private","Bilibili"]'));
+        const legacyWithChina = await request('["Bilibili","Location:CN"]');
+        expect(legacyWithChina).toBe(await request('["Location:CN"]'));
+        expect(legacyWithChina).not.toContain('Bilibili');
+        const streaming = UNIFIED_RULES.find(rule => rule.name === 'Streaming');
+        expect(streaming.site_rules).toContain('primevideo');
+        expect(streaming.site_rules).not.toContain('amazon');
         const fallback = t('outboundNames.Fall Back');
         for (const name of PREDEFINED_RULE_SETS.balanced.map(key => t(`outboundNames.${key}`))) {
             expect(omitted).toContain(name);
@@ -102,6 +113,7 @@ describe('rule selection and translations', () => {
                 { domain_suffix: ['work.example'], outbound: 'Work' }
             ]));
             expect(routing.rules.filter(rule => rule.rule_set || rule.ip_is_private)).toEqual([
+                { rule_set: ['private'], action: 'resolve', server: 'dns_local' },
                 { rule_set: ['private'], outbound: 'DIRECT' },
                 { ip_is_private: true, outbound: 'DIRECT' }
             ]);
@@ -421,7 +433,7 @@ describe('form state', () => {
         expect(form).toMatchObject({
             selectedPredefinedRule: 'balanced', selectedRules: PREDEFINED_RULE_SETS.balanced, customRules: [], customUA: '',
             currentConfigId: '', groupByCountry: false, includeAutoSelect: false, enableClashUI: false,
-            externalController: '', externalUiDownloadUrl: '', showAdvanced: true, ...draft, configValidationState: 'success'
+            externalController: '', externalUiDownloadUrl: '', showAdvanced: false, ...draft, configValidationState: 'success'
         });
         expect(localStorage.setItem.mock.calls.map(([key]) => key)).not.toContain('configEditor');
         expect(localStorage.setItem.mock.calls.map(([key]) => key)).not.toContain('configType');
@@ -435,7 +447,7 @@ describe('form state', () => {
         expect(new URL(form.generatedLinks.clash).searchParams.get('selectedRules')).toBe('[]');
         expect(new URL(form.getSubconverterUrl()).searchParams.get('selectedRules')).toBe('[]');
         form.populateFormFromUrl(subscription({ selectedRules: 'unknown', customRules: '{}' }));
-        expect(form).toMatchObject({ selectedPredefinedRule: 'balanced', showAdvanced: true, customRules: [] });
+        expect(form).toMatchObject({ selectedPredefinedRule: 'balanced', showAdvanced: false, customRules: [] });
     });
 
     it('updates previews and copies on edits, and blocks invalid JSON until it is corrected or cleared', async () => {
@@ -664,6 +676,9 @@ describe('delivered browser script', () => {
         expect(html).not.toMatch(/formLogicFn\.toString|__name|function customRulesData/);
         expect(html).toMatch(/writeText\([^;]+?\)\.then\(\(\) =&gt; \{ copied =/);
         expect(html).toContain('x-show="generatedLinks?.xray"');
+        expect(html).toContain('x-model="subconverterTarget"');
+        expect(html).toContain('<option value="clash">Clash</option>');
+        expect(html).toContain('<option value="surge">Surge</option>');
         await expect(stat('src/components/SubscribeLinks.jsx')).rejects.toMatchObject({ code: 'ENOENT' });
     });
 });

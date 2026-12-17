@@ -272,6 +272,149 @@ describe('sing-box rule-set download compatibility', () => {
         }
     });
 
+    it.each(['1.13', '1.14'])('binds retained base DNS remote rule sets to the base default HTTP client across overrides on %s', async version => {
+        const baseProxy = { type: 'direct', tag: 'corp-direct' };
+        const baseSet = remoteSet('corp-dns-rules');
+        const explicitDefaultBase = {
+            ...SING_BOX_CONFIG,
+            outbounds: [{ type: 'direct', tag: 'DIRECT' }, baseProxy],
+            http_clients: [{ tag: 'corp-http', detour: baseProxy.tag }],
+            dns: { servers: [customDns], final: customDns.tag, rules: [{ rule_set: [baseSet.tag], server: customDns.tag }] },
+            route: { default_http_client: 'corp-http', rule_set: [baseSet] }
+        };
+        const implicitDefaultBase = {
+            ...explicitDefaultBase,
+            route: { rule_set: [baseSet] }
+        };
+        for (const base of [explicitDefaultBase, implicitDefaultBase]) {
+            const config = await build({
+                http_clients: [{ tag: 'sub-http', detour: proxy.tag }],
+                route: { default_http_client: 'sub-http', rule_set: [remoteSet('sub-rules', {})] }
+            }, { version, base });
+            if (version === '1.14') {
+                expect(config.http_clients.map(client => client.tag)).toEqual(['sub-http', 'corp-http']);
+                expect(config.route.default_http_client).toBe('sub-http');
+                expect(findRuleSet(config, baseSet.tag).http_client).toBe('corp-http');
+            } else {
+                expect(findRuleSet(config, baseSet.tag).download_detour).toBe(baseProxy.tag);
+                expect(findRuleSet(config, 'sub-rules').download_detour).toBe(proxy.tag);
+            }
+        }
+
+        const httpClientsOnly = await build({
+            http_clients: [{ tag: 'sub-http', detour: proxy.tag }]
+        }, { version, base: implicitDefaultBase });
+        if (version === '1.14') {
+            expect(httpClientsOnly.http_clients.map(client => client.tag)).toEqual(['sub-http', 'corp-http']);
+            expect(findRuleSet(httpClientsOnly, baseSet.tag).http_client).toBe('corp-http');
+        } else {
+            expect(findRuleSet(httpClientsOnly, baseSet.tag).download_detour).toBe(baseProxy.tag);
+        }
+
+        const collidingBase = {
+            ...SING_BOX_CONFIG,
+            outbounds: [{ type: 'direct', tag: 'DIRECT' }, baseProxy],
+            http_clients: [{ tag: 'default', detour: baseProxy.tag }],
+            dns: { servers: [customDns], final: customDns.tag, rules: [{ rule_set: [baseSet.tag], server: customDns.tag }] },
+            route: { default_http_client: 'default', rule_set: [baseSet] }
+        };
+        const colliding = await build({
+            http_clients: [{ tag: 'default', detour: proxy.tag }],
+            route: { default_http_client: 'default', rule_set: [remoteSet('sub-rules', {})] }
+        }, { version, base: collidingBase });
+        if (version === '1.14') {
+            expect(colliding.http_clients).toEqual([
+                { tag: 'default', detour: proxy.tag },
+                { tag: 'default-base', detour: baseProxy.tag }
+            ]);
+            expect(colliding.route.default_http_client).toBe('default');
+            expect(findRuleSet(colliding, baseSet.tag).http_client).toBe('default-base');
+        } else {
+            expect(findRuleSet(colliding, baseSet.tag).download_detour).toBe(baseProxy.tag);
+            expect(findRuleSet(colliding, 'sub-rules').download_detour).toBe(proxy.tag);
+        }
+
+        const baseRelay = { ...proxy, tag: 'Relay', server: 'base-relay.example' };
+        const subRelay = { ...proxy, tag: 'Relay', server: 'sub-relay.example' };
+        const sameDetourBase = {
+            ...SING_BOX_CONFIG,
+            outbounds: [{ type: 'direct', tag: 'DIRECT' }, baseRelay],
+            http_clients: [{ tag: 'default', detour: 'Relay' }, { tag: 'base-only', detour: 'DIRECT' }],
+            dns: { servers: [customDns], final: customDns.tag, rules: [{ rule_set: [baseSet.tag], server: customDns.tag }] },
+            route: { default_http_client: 'default', rule_set: [baseSet] }
+        };
+        const sameDetourAndSubRef = await build({
+            outbounds: [subRelay],
+            http_clients: [{ tag: 'default', detour: 'Relay' }],
+            route: { default_http_client: 'default', rule_set: [remoteSet('sub-rules', { http_client: 'base-only' })] }
+        }, { version, base: sameDetourBase });
+        if (version === '1.14') {
+            expect(sameDetourAndSubRef.http_clients).toEqual([
+                { tag: 'default', detour: 'Relay 2' },
+                { tag: 'base-only', detour: 'DIRECT' },
+                { tag: 'default-base', detour: 'Relay' }
+            ]);
+            expect(findRuleSet(sameDetourAndSubRef, baseSet.tag).http_client).toBe('default-base');
+            expect(findRuleSet(sameDetourAndSubRef, 'sub-rules').http_client).toBe('base-only');
+        } else {
+            expect(findRuleSet(sameDetourAndSubRef, baseSet.tag).download_detour).toBe('Relay');
+            expect(findRuleSet(sameDetourAndSubRef, 'sub-rules').download_detour).toBe('DIRECT');
+        }
+
+        const emptyClientsBase = {
+            ...SING_BOX_CONFIG,
+            outbounds: [{ type: 'direct', tag: 'DIRECT' }, baseRelay],
+            http_clients: [{ tag: 'base-relay', detour: 'Relay' }],
+            dns: { servers: [customDns], final: customDns.tag, rules: [] },
+            route: { rule_set: [] }
+        };
+        const emptyClientsOverride = await build({
+            outbounds: [proxy],
+            http_clients: [],
+            route: {
+                rule_set: [
+                    remoteSet('named-ref', { http_client: 'base-relay' }),
+                    remoteSet('default-direct')
+                ]
+            }
+        }, { version, base: emptyClientsBase });
+        if (version === '1.14') {
+            expect(emptyClientsOverride.http_clients).toEqual([
+                { tag: 'rule-set-download', detour: 'DIRECT' },
+                { tag: 'base-relay', detour: 'Relay' }
+            ]);
+            expect(emptyClientsOverride.route.default_http_client).toBe('rule-set-download');
+            expect(findRuleSet(emptyClientsOverride, 'named-ref').http_client).toBe('base-relay');
+            expect(findRuleSet(emptyClientsOverride, 'default-direct')).not.toHaveProperty('http_client');
+        } else {
+            expect(findRuleSet(emptyClientsOverride, 'named-ref').download_detour).toBe('Relay');
+            expect(findRuleSet(emptyClientsOverride, 'default-direct').download_detour).toBe('DIRECT');
+        }
+    });
+
+    it('strips inherited experimental.clash_api when enableClashUI is explicitly false while preserving it when omitted', async () => {
+        const baseWithClashApi = {
+            ...SING_BOX_CONFIG,
+            experimental: {
+                ...SING_BOX_CONFIG.experimental,
+                clash_api: { external_controller: '127.0.0.1:9090', secret: 'base-secret' }
+            }
+        };
+        const subWithClashApi = JSON.stringify({
+            outbounds: [proxy],
+            experimental: { clash_api: { external_controller: '0.0.0.0:9091', external_ui_download_detour: 'MissingNode' } }
+        });
+        const disabledBase = await new SingboxConfigBuilder(JSON.stringify({ outbounds: [proxy] }), 'minimal', [], baseWithClashApi, 'en-US', null, false, false, null, null, '1.14').build();
+        expect(disabledBase.experimental).not.toHaveProperty('clash_api');
+        expect(disabledBase.experimental.cache_file).toEqual(SING_BOX_CONFIG.experimental.cache_file);
+
+        const disabledSub = await new SingboxConfigBuilder(subWithClashApi, 'minimal', [], SING_BOX_CONFIG, 'en-US', null, false, false, null, null, '1.14').build();
+        expect(disabledSub.experimental).not.toHaveProperty('clash_api');
+
+        const omitted = await new SingboxConfigBuilder(JSON.stringify({ outbounds: [proxy] }), 'minimal', [], baseWithClashApi, 'en-US', null, false, undefined, null, null, '1.14').build();
+        expect(omitted.experimental.clash_api).toEqual({ external_controller: '127.0.0.1:9090', secret: 'base-secret' });
+    });
+
     it.each(['1.13', '1.14'])('rejects an unknown named http_client instead of silently falling back to DIRECT on %s', async version => {
         const missingOnRuleSet = build({
             route: { rule_set: [remoteSet('broken', { http_client: 'missing-client' })] }

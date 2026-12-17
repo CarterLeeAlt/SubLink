@@ -80,17 +80,18 @@ describe('Surge saved rules and subscription hosts', () => {
     const proxyLine = `${proxy.name} = ss, ${proxy.server}, ${proxy.port}, encrypt-method=${proxy.cipher}, password=${proxy.password}`;
     afterEach(() => vi.unstubAllGlobals());
 
-    it('merges remote Host sections by hostname and preserves defaults and their order', async () => {
+    it('merges remote Host sections by hostname with concrete hosts ahead of wildcards', async () => {
         const sources = new Map([
-            ['https://first.example/config', `[Proxy]\n${proxyLine}\n[Host]\na.Example = 192.0.2.1\nOnly.First = 192.0.2.3`],
-            ['https://second.example/config', `[Proxy]\n${proxyLine}\n[Host]\nA.EXAMPLE  = 192.0.2.2\nonly.second = 192.0.2.4`],
+            ['https://first.example/config', `[Proxy]\n${proxyLine}\n[Host]\na.Example = 192.0.2.1\nOnly.First = 192.0.2.3\nnas.home.arpa = 192.168.1.2\nnas?.example.com = 192.168.1.9`],
+            ['https://second.example/config', `[Proxy]\n${proxyLine}\n[Host]\nA.EXAMPLE  = 192.0.2.2\nonly.second = 192.0.2.4\nnas1.example.com = 192.168.1.10`],
             ['https://third.example/config', `[Proxy]\n${proxyLine}\n[Host]`]
         ]);
         vi.stubGlobal('fetch', vi.fn(async url => new Response(sources.get(url))));
         const result = await convert(createApp(), 'surge', { config: [...sources.keys()].join('\n') });
         expect(result.status).toBe(200);
         expect(convertSurgeIniToJson(await result.text()).host).toEqual([
-            ...SURGE_CONFIG.host, 'A.EXAMPLE  = 192.0.2.2', 'Only.First = 192.0.2.3', 'only.second = 192.0.2.4'
+            'A.EXAMPLE  = 192.0.2.2', 'Only.First = 192.0.2.3', 'nas.home.arpa = 192.168.1.2', 'only.second = 192.0.2.4', 'nas1.example.com = 192.168.1.10',
+            ...SURGE_CONFIG.host, 'nas?.example.com = 192.168.1.9'
         ]);
     });
 

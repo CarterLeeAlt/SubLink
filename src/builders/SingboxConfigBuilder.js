@@ -6,7 +6,7 @@ import { deepCopy, groupProxiesByCountry, normalizeHysteria2PortRanges, parseBan
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers as buildSelectorMemberList, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames } from './helpers/groupBuilder.js';
 import { addCycleFreeMembers, buildGroupMemberGraph, normalizeGroupName } from './helpers/groupNameUtils.js';
-import { DEFAULT_UI_DOWNLOAD_URL } from '../config/ruleUrls.js';
+import { DEFAULT_UI_DOWNLOAD_URL, SITE_RULE_SET_BASE_URL } from '../config/ruleUrls.js';
 import { UNIFIED_RULES } from '../config/rules.js';
 import { InvalidConfigError } from '../services/errors.js';
 import { getLegacySingboxOutboundActions, isEmptyDirectOutbound, migrateLegacySingboxRoutes, rewriteSingboxDnsOutbound, visitSingboxRules } from '../parsers/subscription/subscriptionContentParser.js';
@@ -124,10 +124,19 @@ function pickDirectDnsResolverTag(servers, outbounds, allowFallback = true) {
     return (candidates.find(server => server.type === 'udp') ?? candidates[0])?.tag;
 }
 
+function isBuiltInFakeIpRule(rule) {
+    if (!rule || typeof rule !== 'object' || rule.server !== 'dns_fakeip') return false;
+    if (rule.type !== undefined && rule.type !== '' && rule.type !== 'default') return false;
+    const isGeolocationNonCn = rule.rule_set === 'geolocation-!cn' ||
+        (Array.isArray(rule.rule_set) && rule.rule_set.length === 1 && rule.rule_set[0] === 'geolocation-!cn');
+    if (!isGeolocationNonCn) return false;
+    return Object.keys(rule).every(key => ['type', 'rule_set', 'query_type', 'server', 'action', 'disable_cache', 'rewrite_ttl', 'client_subnet'].includes(key));
+}
+
 export class SingboxConfigBuilder extends BaseConfigBuilder {
     proxyDetourField = 'detour';
 
-    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI = false, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = false) {
+    constructor(inputString, selectedRules = undefined, customRules, baseConfig, lang, userAgent, groupByCountry = false, enableClashUI, externalController, externalUiDownloadUrl, singboxVersion = '1.12', includeAutoSelect = false) {
         const defaultBaseConfig = singboxVersion === '1.11' ? SING_BOX_CONFIG_V1_11 : SING_BOX_CONFIG;
         super(inputString, baseConfig ?? defaultBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect, selectedRules);
 
@@ -140,7 +149,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.singboxVersion = singboxVersion;
         this.droppedOutboundTags = new Set();
         this.dnsDetourSources = new WeakMap();
+        this.preferDirectDefaultHttpClient = false;
         const usesDefaultTemplate = baseConfig == null || baseConfig === defaultBaseConfig;
+        this.baseDnsRules = new Set(Array.isArray(this.config.dns?.rules) ? this.config.dns.rules : []);
         this.templateDnsRules = new Set(usesDefaultTemplate ? this.config.dns.rules : []);
         this.templateDirectOutbound = usesDefaultTemplate ? this.config.outbounds[0] : undefined;
         this.templateRoute = usesDefaultTemplate ? this.config.route : undefined;
@@ -163,6 +174,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
 
         const previousRuleSets = this.config.route?.rule_set;
+        const previousDefaultHttpClient = this.config.route?.default_http_client;
         const previousHttpClients = this.config.http_clients;
         const { dns, ...otherOverrides } = overrides;
         // Install route and dialers first so DNS merging sees their final resolver references.
@@ -189,6 +201,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         if (Object.hasOwn(overrides, 'dns')) super.applyConfigOverrides({ dns }, sourceType, source);
 
         const overridesRoute = Object.hasOwn(overrides, 'route');
+        const overridesHttpClients = Object.hasOwn(overrides, 'http_clients');
         if (source) {
             if (overridesRoute) {
                 source.route = this.config.route;
@@ -202,35 +215,101 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             if (Array.isArray(overrides.http_clients)) source.httpClients = this.config.http_clients;
             if (Object.hasOwn(overrides, 'experimental')) source.clashApi = this.config.experimental?.clash_api;
         }
+        const hasPreviousDefault = previousDefaultHttpClient != null && previousDefaultHttpClient !== '';
+        const firstPreviousClient = Array.isArray(previousHttpClients) ? previousHttpClients[0] : undefined;
+        const baseDefaultClient = hasPreviousDefault
+            ? previousDefaultHttpClient
+            : (firstPreviousClient?.tag || (firstPreviousClient && typeof firstPreviousClient === 'object' && !Array.isArray(firstPreviousClient) ? firstPreviousClient : undefined));
+        const bindImplicitBaseClient = (ruleSet) => {
+            if (baseDefaultClient !== undefined && ruleSet?.type === 'remote' &&
+                !ruleSet.download_detour && (ruleSet.http_client == null || ruleSet.http_client === '')) {
+                // Preserve the base config's effective HTTP client when a subscription replaces route or http_clients.
+                ruleSet.http_client = deepCopy(baseDefaultClient);
+            }
+            return ruleSet;
+        };
+
+        let baseOwnedRuleSets = [];
         if (overridesRoute && Array.isArray(previousRuleSets)) {
             const ruleSets = Array.isArray(this.config.route?.rule_set) ? this.config.route.rule_set : [];
             const keptTags = new Set(ruleSets.map(ruleSet => ruleSet?.tag));
             const dnsTags = getDnsRuleSetTags(this.config.dns?.rules);
-            const retained = previousRuleSets.filter(ruleSet => dnsTags.has(ruleSet?.tag) && !keptTags.has(ruleSet.tag));
-            if (retained.length > 0) {
+            baseOwnedRuleSets = previousRuleSets
+                .filter(ruleSet => dnsTags.has(ruleSet?.tag) && !keptTags.has(ruleSet.tag))
+                .map(bindImplicitBaseClient);
+            if (baseOwnedRuleSets.length > 0) {
                 this.config.route ??= {};
-                this.config.route.rule_set = [...ruleSets, ...retained];
+                this.config.route.rule_set = [...ruleSets, ...baseOwnedRuleSets];
+            }
+        } else if (!overridesRoute && overridesHttpClients && Array.isArray(this.config.route?.rule_set)) {
+            baseOwnedRuleSets = this.config.route.rule_set;
+            const hasExplicitCurrentDefault = this.config.route.default_http_client != null && this.config.route.default_http_client !== '';
+            if (!hasExplicitCurrentDefault) {
+                baseOwnedRuleSets.forEach(bindImplicitBaseClient);
             }
         }
 
-        if (Object.hasOwn(overrides, 'http_clients') && Array.isArray(previousHttpClients)) {
+        if (overridesHttpClients && Array.isArray(previousHttpClients)) {
             const currentClients = Array.isArray(this.config.http_clients) ? this.config.http_clients : [];
-            const existingTags = new Set(currentClients.map(client => client?.tag).filter(Boolean));
-            const referencedTags = new Set();
+            const currentByTag = new Map(currentClients.filter(client => client?.tag).map(client => [client.tag, client]));
+            const previousByTag = new Map(previousHttpClients.filter(client => client?.tag).map(client => [client.tag, client]));
+            const occupiedTags = new Set([...currentByTag.keys(), ...previousByTag.keys()]);
+            const resolvedTags = new Map();
+            const retainedClients = [];
+            const retainBaseClientTag = (tag) => {
+                if (!previousByTag.has(tag)) return tag;
+                if (resolvedTags.has(tag)) return resolvedTags.get(tag);
+                const prevClient = previousByTag.get(tag);
+                const currClient = currentByTag.get(tag);
+                if (!currClient) {
+                    occupiedTags.add(tag);
+                    retainedClients.push(prevClient);
+                    resolvedTags.set(tag, tag);
+                    return tag;
+                }
+                // Never alias a base-owned client onto an incoming source's client, whose detour may later be rewritten on dedup.
+                let renamed = `${tag}-base`;
+                for (let suffix = 2; occupiedTags.has(renamed); suffix++) renamed = `${tag}-base-${suffix}`;
+                occupiedTags.add(renamed);
+                prevClient.tag = renamed;
+                retainedClients.push(prevClient);
+                resolvedTags.set(tag, renamed);
+                return renamed;
+            };
+
             if (typeof this.config.route?.default_http_client === 'string' && this.config.route.default_http_client) {
-                referencedTags.add(this.config.route.default_http_client);
-            }
-            for (const ruleSet of this.config.route?.rule_set ?? []) {
-                if (ruleSet?.type === 'remote' && typeof ruleSet.http_client === 'string' && ruleSet.http_client) {
-                    referencedTags.add(ruleSet.http_client);
+                const defaultTag = this.config.route.default_http_client;
+                if (!overridesRoute) {
+                    this.config.route.default_http_client = retainBaseClientTag(defaultTag);
+                } else if (!currentByTag.has(defaultTag)) {
+                    retainBaseClientTag(defaultTag);
                 }
             }
-            const retainedClients = previousHttpClients.filter(client =>
-                client?.tag && referencedTags.has(client.tag) && !existingTags.has(client.tag));
+            const baseOwnedSet = new Set(baseOwnedRuleSets);
+            for (const ruleSet of this.config.route?.rule_set ?? []) {
+                if (ruleSet?.type !== 'remote' || typeof ruleSet.http_client !== 'string' || !ruleSet.http_client) continue;
+                if (baseOwnedSet.has(ruleSet)) {
+                    ruleSet.http_client = retainBaseClientTag(ruleSet.http_client);
+                } else if (!currentByTag.has(ruleSet.http_client)) {
+                    retainBaseClientTag(ruleSet.http_client);
+                }
+            }
+            if (overridesRoute && this.config.route?.default_http_client != null && this.config.route.default_http_client !== '') {
+                this.preferDirectDefaultHttpClient = false;
+            }
+            if (currentClients.length > 0) {
+                this.preferDirectDefaultHttpClient = false;
+            }
             if (retainedClients.length > 0) {
                 // Keep incoming clients first so implicit http_clients[0] stays bound to the override.
                 this.config.http_clients = [...currentClients, ...retainedClients];
+                if (currentClients.length === 0 && !(this.config.route?.default_http_client != null && this.config.route.default_http_client !== '')) {
+                    // An explicit empty http_clients override should keep unannotated rule sets on DIRECT instead of promoting a retained named client to index 0.
+                    this.preferDirectDefaultHttpClient = true;
+                }
             }
+        } else if (overridesRoute && this.config.route?.default_http_client != null && this.config.route.default_http_client !== '') {
+            this.preferDirectDefaultHttpClient = false;
         }
     }
 
@@ -910,7 +989,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         };
         if (this.singboxVersion === '1.14') {
             if (!this.config.route.default_http_client) {
-                if (clients.length === 0) this.config.http_clients = [{ tag: RULE_SET_HTTP_CLIENT_TAG, detour: directTag }];
+                if (clients.length === 0 || this.preferDirectDefaultHttpClient) {
+                    const usedTags = new Set(clients.map(client => client?.tag).filter(Boolean));
+                    let defaultTag = RULE_SET_HTTP_CLIENT_TAG;
+                    for (let suffix = 2; usedTags.has(defaultTag); suffix++) defaultTag = `${RULE_SET_HTTP_CLIENT_TAG}-${suffix}`;
+                    this.config.http_clients = [{ tag: defaultTag, detour: directTag }, ...clients];
+                }
                 this.config.route.default_http_client = this.config.http_clients[0].tag;
             } else if (typeof this.config.route.default_http_client === 'string') {
                 resolveNamedClient(this.config.route.default_http_client, 'Default HTTP client');
@@ -925,7 +1009,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             const hasDefaultClient = this.config.route.default_http_client != null && this.config.route.default_http_client !== '';
             const defaultClient = hasDefaultClient
                 ? resolveNamedClient(this.config.route.default_http_client, 'Default HTTP client')
-                : clients[0];
+                : (this.preferDirectDefaultHttpClient ? undefined : clients[0]);
             for (const ruleSet of ruleSets) {
                 if (ruleSet?.type === 'remote' && !ruleSet.download_detour) {
                     const hasExplicitClient = ruleSet.http_client != null && ruleSet.http_client !== '';
@@ -1012,9 +1096,19 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
     addInlineFakeIpDnsRules(dnsServers) {
         const dnsRules = this.config.dns?.rules;
-        if (!Array.isArray(dnsRules) || !dnsServers.some(server => server?.tag === 'dns_fakeip')) return;
-        const fakeIpIndex = dnsRules.findIndex(rule => rule?.server === 'dns_fakeip');
+        if (!Array.isArray(dnsRules) ||
+            !dnsServers.some(server => server?.tag === 'dns_fakeip' && (server.type === 'fakeip' || server.address === 'fakeip'))) return;
+        const fakeIpIndex = dnsRules.findIndex(rule => this.baseDnsRules.has(rule) && isBuiltInFakeIpRule(rule));
         if (fakeIpIndex === -1) return;
+        const fakeIpRule = dnsRules[fakeIpIndex];
+        if (!this.templateDnsRules.has(fakeIpRule)) {
+            const existingGeoNonCn = Array.isArray(this.config.route?.rule_set)
+                ? this.config.route.rule_set.find(ruleSet => ruleSet?.tag === 'geolocation-!cn')
+                : undefined;
+            if (existingGeoNonCn && !(existingGeoNonCn.type === 'remote' && existingGeoNonCn.url === `${SITE_RULE_SET_BASE_URL}geolocation-!cn.srs`)) {
+                return;
+            }
+        }
 
         const selected = new Set(this.getOutboundsList());
         const proxyRules = UNIFIED_RULES.filter(({ name }) => selected.has(name) && !DIRECT_DEFAULT_RULES.has(name));
@@ -1135,7 +1229,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
 
             batch.filter(rule => rule.site_rules[0]).forEach(rule => {
-                addRoute(rule, { rule_set: rule.site_rules.map(resolveRuleSetTag) }, targets);
+                const ruleSetTags = rule.site_rules.map(resolveRuleSetTag);
+                if (rule === SYSTEM_DIRECT_RULE && dnsServers.some(server => server?.tag === 'dns_local')) {
+                    // Resolve private hostnames via dns_local so mixed-in connections do not bypass dns.rules through DIRECT.domain_resolver.
+                    targets.push({ rule_set: ruleSetTags, action: 'resolve', server: 'dns_local' });
+                }
+                addRoute(rule, { rule_set: ruleSetTags }, targets);
             });
 
             for (const rule of batch) {
@@ -1178,7 +1277,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.config.route.auto_detect_interface = true;
         // 如果启用了 Clash UI，添加配置
         // 如果启用 Clash UI 或传入了自定义参数，添加/覆盖 Clash API 配置
-        if (this.enableClashUI || this.externalController || this.externalUiDownloadUrl) {
+        if (this.enableClashUI === false) {
+            // Explicit opt-out also removes inherited clash_api settings from base or imported configs.
+            if (this.config.experimental && typeof this.config.experimental === 'object' && !Array.isArray(this.config.experimental)) {
+                delete this.config.experimental.clash_api;
+            }
+        } else if (this.enableClashUI || this.externalController || this.externalUiDownloadUrl) {
             const defaultExternalController = "0.0.0.0:9090";
             const defaultExternalUi = "./ui";
             const defaultSecret = "";

@@ -224,10 +224,20 @@ export const Form = (props) => {
 
   {/* Subconverter External Config */}
   <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-sm border border-gray-200 dark:border-gray-700 p-6">
-    <h3 class="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2 mb-2">
-      <i class="fas fa-file-export text-gray-400"></i>
-      {t('subconverterConfigTitle')}
-    </h3>
+    <div class="flex items-center justify-between gap-3 mb-2">
+      <h3 class="text-lg font-semibold text-gray-900 dark:text-white flex items-center gap-2">
+        <i class="fas fa-file-export text-gray-400"></i>
+        {t('subconverterConfigTitle')}
+      </h3>
+      <select
+        x-model="subconverterTarget"
+        aria-label={t('subconverterTarget')}
+        class="px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-700 text-sm font-medium text-gray-700 dark:text-gray-200 focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+      >
+        <option value="clash">Clash</option>
+        <option value="surge">Surge</option>
+      </select>
+    </div>
     <p class="text-sm text-gray-500 dark:text-gray-400 mb-4">{t('subconverterConfigDesc')}</p>
     <div class="px-4 py-3 rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900">
       <p class="font-mono text-sm text-gray-600 dark:text-gray-400 break-all" x-show="customRulesValid" x-text="getSubconverterUrl()"></p>

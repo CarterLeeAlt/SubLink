@@ -94,6 +94,42 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
         expect(config.dns.rules).toEqual(override.dns.rules);
     });
 
+    it('does not inject built-in inline Fake-IP rules into custom or subscription DNS policies named dns_fakeip', async () => {
+        const customBase = structuredClone(baseConfig);
+        customBase.dns.rules = [{ domain_suffix: ['corp.internal'], query_type: ['A'], server: 'dns_fakeip' }];
+        const customResult = await buildConfig(version, customBase, ['Meta', 'X Corp', 'Financial']);
+        expect(customResult.dns.rules).toEqual(customBase.dns.rules);
+
+        const subDns = structuredClone(baseConfig.dns);
+        subDns.rules = [{ domain_suffix: ['sub.example'], query_type: ['A'], server: 'dns_fakeip' }];
+        const subInput = JSON.stringify({ ...JSON.parse(sampleInput), dns: subDns });
+        const subResult = await buildConfig(version, baseConfig, ['Meta', 'X Corp', 'Financial'], [], subInput);
+        expect(subResult.dns.rules).toEqual(subDns.rules);
+
+        const customGeolocationBase = structuredClone(baseConfig);
+        customGeolocationBase.route.rule_set = [
+            { tag: 'geolocation-!cn', type: 'inline', rules: [{ domain_suffix: ['team.internal'] }] }
+        ];
+        const customGeoResult = await buildConfig(version, customGeolocationBase, ['Meta', 'X Corp', 'Financial']);
+        expect(customGeoResult.dns.rules).toEqual(customGeolocationBase.dns.rules);
+
+        const explicitDefaultTypeBase = structuredClone(baseConfig);
+        const defaultFakeIpRule = explicitDefaultTypeBase.dns.rules.find(entry => entry.server === 'dns_fakeip');
+        defaultFakeIpRule.type = 'default';
+        const defaultTypeResult = await buildConfig(version, explicitDefaultTypeBase, ['Financial']);
+        expect(defaultTypeResult.dns.rules.at(-1)).toMatchObject({
+            domain_suffix: expect.arrayContaining(['privy.io']),
+            server: 'dns_fakeip'
+        });
+
+        const subOverrideGeoInput = JSON.stringify({
+            ...JSON.parse(sampleInput),
+            route: { rule_set: [{ tag: 'geolocation-!cn', type: 'inline', rules: [{ domain_suffix: ['team.internal'] }] }] }
+        });
+        const subOverrideGeoResult = await buildConfig(version, explicitDefaultTypeBase, ['Financial'], [], subOverrideGeoInput);
+        expect(subOverrideGeoResult.dns.rules).toEqual(explicitDefaultTypeBase.dns.rules);
+    });
+
     it('follows the existing Fake-IP query types, defaulting to A if omitted', async () => {
         const override = structuredClone(baseConfig);
         const rule = override.dns.rules.find(entry => entry.server === 'dns_fakeip');

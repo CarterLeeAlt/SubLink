@@ -105,6 +105,7 @@ describe('system direct rules', () => {
             { domain: ['version.dessci.com'], action: 'reject' },
             { domain: exactDomains, outbound: 'DIRECT' },
             { domain_suffix: suffixDomains, outbound: 'DIRECT' },
+            { rule_set: ['private'], action: 'resolve', server: 'dns_local' },
             { rule_set: ['private'], outbound: 'DIRECT' },
             { rule_set: ['microsoft'], outbound: t('outboundNames.Microsoft') },
             { rule_set: ['apple'], outbound: t('outboundNames.Apple') },
@@ -129,6 +130,25 @@ describe('system direct rules', () => {
         ]);
         expect(config.outbounds.map(outbound => outbound.tag)).not.toContain('Private');
         expect(config.outbounds.map(outbound => outbound.tag)).toContain('ClockOverride');
+    });
+
+    it('omits sing-box private resolve action without dns_local and follows renamed private rule sets', async () => {
+        const noLocalBase = structuredClone(SING_BOX_CONFIG);
+        noLocalBase.dns.servers = noLocalBase.dns.servers.filter(server => server.tag !== 'dns_local');
+        noLocalBase.dns.rules = noLocalBase.dns.rules.filter(rule => rule.server !== 'dns_local');
+        const withoutLocal = await new SingboxConfigBuilder(input, [], [], noLocalBase, lang, null, false, undefined, null, null, '1.14').build();
+        expect(withoutLocal.route.rules.some(rule => rule.action === 'resolve')).toBe(false);
+        expect(withoutLocal.route.rules).toContainEqual({ rule_set: ['private'], outbound: 'DIRECT' });
+
+        const renamedInput = JSON.stringify({
+            route: { rule_set: [{ type: 'inline', tag: 'private', rules: [{ domain: ['custom.private'] }] }] },
+            outbounds: [{ type: 'shadowsocks', tag: 'Node', server: 'example.com', server_port: 443, method: 'aes-128-gcm', password: 'pw' }]
+        });
+        const renamed = await new SingboxConfigBuilder(renamedInput, [], [], SING_BOX_CONFIG, lang, null, false, undefined, null, null, '1.14').build();
+        const resolveIdx = renamed.route.rules.findIndex(rule => rule.action === 'resolve' && rule.server === 'dns_local');
+        expect(resolveIdx).toBeGreaterThan(-1);
+        expect(renamed.route.rules[resolveIdx]).toEqual({ rule_set: ['sublink-private'], action: 'resolve', server: 'dns_local' });
+        expect(renamed.route.rules[resolveIdx + 1]).toEqual({ rule_set: ['sublink-private'], outbound: 'DIRECT' });
     });
 
     it('emits Surge direct rules and keeps NTP outside the real IP exceptions', async () => {

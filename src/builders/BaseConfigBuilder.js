@@ -4,7 +4,7 @@ import { createTranslator } from '../i18n/index.js';
 import { generateRules, getOutbounds } from '../config/index.js';
 import { InvalidConfigError } from '../services/errors.js';
 import { addCycleFreeMembers, normalizeGroupName } from './helpers/groupNameUtils.js';
-import { getRemoteClashOverrides, isConfigMapping, isValidClashProxy } from './helpers/clashConfigUtils.js';
+import { getClashFakeIpFilterMergeState, getRemoteClashOverrides, isConfigMapping, isValidClashProxy } from './helpers/clashConfigUtils.js';
 
 export class BaseConfigBuilder {
     constructor(inputString, baseConfig, lang, userAgent, groupByCountry = false, includeAutoSelect = false, selectedRules = undefined) {
@@ -296,6 +296,7 @@ export class BaseConfigBuilder {
         const result = isConfigMapping(existing) ? deepCopy(existing) : {};
         const replacingArrayKeys = new Set(['nameserver', 'fallback']);
         const mergingArrayKeys = new Set(['fake-ip-filter']);
+        const { modeChanged, replaceFilter } = getClashFakeIpFilterMergeState(result, incoming);
 
         Object.entries(incoming).forEach(([key, value]) => {
             if (replacingArrayKeys.has(key) && Array.isArray(value)) {
@@ -304,7 +305,7 @@ export class BaseConfigBuilder {
                     result[key] = [...new Set(value)];
                 }
             } else if (mergingArrayKeys.has(key) && Array.isArray(value)) {
-                if (Array.isArray(result[key])) {
+                if (!replaceFilter && Array.isArray(result[key])) {
                     // Merge arrays and deduplicate
                     result[key] = [...new Set([...result[key], ...value])];
                 } else {
@@ -317,6 +318,11 @@ export class BaseConfigBuilder {
                 result[key] = deepCopy(value);
             }
         });
+
+        if (modeChanged && (!Object.hasOwn(incoming, 'fake-ip-filter') || incoming['fake-ip-filter'] == null)) {
+            // Emit an explicit empty list so Mihomo overrides DefaultRawConfig().DNS.FakeIPFilter instead of loading bare hostnames in rule/whitelist mode.
+            result['fake-ip-filter'] = [];
+        }
 
         if (Array.isArray(incoming.fallback) && incoming.fallback.length === 0 &&
             Array.isArray(result.nameserver) && result.nameserver.length > 0) {
