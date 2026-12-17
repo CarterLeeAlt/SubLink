@@ -59,6 +59,16 @@ export const UNIFIED_RULES = [
 		ip_rules: []
 	},
 	{
+		name: 'OpenAI',
+		site_rules: ['openai'],
+		ip_rules: []
+	},
+	{
+		name: 'Anthropic',
+		site_rules: ['anthropic'],
+		ip_rules: []
+	},
+	{
 		name: 'AI Services',
 		site_rules: ['category-ai-!cn'],
 		ip_rules: []
@@ -145,6 +155,6 @@ export const DIRECT_DEFAULT_RULES = new Set(['Education', 'Location:CN']);
 
 export const PREDEFINED_RULE_SETS = {
 	minimal: ['Location:CN', 'Non-China'],
-	balanced: ['Location:CN', 'Non-China', 'Github', 'Google', 'Youtube', 'Meta', 'X Corp', 'AI Services', 'Telegram', 'Microsoft', 'Apple', 'Social Media', 'Streaming', 'Financial'],
+	balanced: ['Location:CN', 'Non-China', 'Github', 'Google', 'Youtube', 'Meta', 'X Corp', 'OpenAI', 'Anthropic', 'AI Services', 'Telegram', 'Microsoft', 'Apple', 'Social Media', 'Streaming', 'Financial'],
 	comprehensive: UNIFIED_RULES.map(rule => rule.name)
 };

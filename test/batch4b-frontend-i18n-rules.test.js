@@ -179,7 +179,7 @@ describe('rule selection and translations', () => {
         }
     });
 
-    it.each(['clash', 'singbox', 'surge', 'subconverter'])('orders Youtube, Google, Meta, and X Corp ahead of AI Services and deduplicates Social Media in /%s', async (route) => {
+    it.each(['clash', 'singbox', 'surge', 'subconverter'])('orders Youtube, Google, Meta, X Corp, OpenAI, and Anthropic ahead of AI Services and deduplicates Social Media in /%s', async (route) => {
         const app = createApp();
         const params = new URLSearchParams({ config: node, selectedRules: 'balanced', lang: 'en-US' });
         const response = await app.request(`/${route}?${params}`);
@@ -190,18 +190,29 @@ describe('rule selection and translations', () => {
         const google = t('outboundNames.Google');
         const meta = t('outboundNames.Meta');
         const xCorp = t('outboundNames.X Corp');
+        const openai = t('outboundNames.OpenAI');
+        const anthropic = t('outboundNames.Anthropic');
         expect(meta).toBe('Ⓜ️ Meta Services');
         expect(xCorp).toBe('𝕏 X Corp.');
+        expect(openai).toBe('💬 OpenAI');
+        expect(anthropic).toBe('✴️ Anthropic');
         const ai = t('outboundNames.AI Services');
         const social = t('outboundNames.Social Media');
         const nonChina = t('outboundNames.Non-China');
         const metaDomains = ['ecto1usercontent.com', 'willow606.com', 'meta-agents-apps.workers.dev'];
         const xCorpDomains = ['grokusercontent.com', 'grok-sandbox.com', 'groktpcontent.com', 'grok.me', 'spacexsi.com'];
 
+        const aiOnlyResponse = await app.request(`/${route}?${new URLSearchParams({ config: node, selectedRules: '["AI Services"]', lang: 'en-US' })}`);
+        expect(aiOnlyResponse.status).toBe(200);
+        const aiOnlyText = await aiOnlyResponse.text();
+        expect(aiOnlyText).toContain(ai);
+        expect(aiOnlyText).not.toContain(openai);
+        expect(aiOnlyText).not.toContain(anthropic);
+
         if (route === 'singbox') {
             const { route: routing } = JSON.parse(text);
             const ruleSetTags = routing.rule_set.map(item => item.tag);
-            expect(ruleSetTags).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'category-ai-!cn', 'tiktok', 'linkedin']));
+            expect(ruleSetTags).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'openai', 'anthropic', 'category-ai-!cn', 'tiktok', 'linkedin']));
             for (const removed of ['facebook', 'instagram', 'twitter']) {
                 expect(ruleSetTags).not.toContain(removed);
             }
@@ -213,6 +224,8 @@ describe('rule selection and translations', () => {
             const googleIdx = ruleSetIndex('google', google);
             const metaIdx = ruleSetIndex('meta', meta);
             const xIdx = ruleSetIndex('x', xCorp);
+            const openaiIdx = ruleSetIndex('openai', openai);
+            const anthropicIdx = ruleSetIndex('anthropic', anthropic);
             const aiIdx = ruleSetIndex('category-ai-!cn', ai);
             const socialIdx = ruleSetIndex('tiktok', social);
             const nonChinaIdx = ruleSetIndex('geolocation-!cn', nonChina);
@@ -221,7 +234,9 @@ describe('rule selection and translations', () => {
             expect(googleIdx).toBeGreaterThan(ytIdx);
             expect(metaIdx).toBeGreaterThan(googleIdx);
             expect(xIdx).toBeGreaterThan(metaIdx);
-            expect(aiIdx).toBeGreaterThan(xIdx);
+            expect(openaiIdx).toBeGreaterThan(xIdx);
+            expect(anthropicIdx).toBeGreaterThan(openaiIdx);
+            expect(aiIdx).toBeGreaterThan(anthropicIdx);
             expect(socialIdx).toBeGreaterThan(aiIdx);
             expect(nonChinaIdx).toBeGreaterThan(socialIdx);
 
@@ -240,7 +255,7 @@ describe('rule selection and translations', () => {
 
         if (route === 'clash') {
             const parsed = yaml.load(text);
-            expect(Object.keys(parsed['rule-providers'])).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'category-ai-!cn', 'tiktok', 'linkedin']));
+            expect(Object.keys(parsed['rule-providers'])).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'openai', 'anthropic', 'category-ai-!cn', 'tiktok', 'linkedin']));
             for (const removed of ['facebook', 'instagram', 'twitter']) {
                 expect(parsed['rule-providers']).not.toHaveProperty(removed);
             }
@@ -249,6 +264,8 @@ describe('rule selection and translations', () => {
             const googleIdx = parsed.rules.indexOf(`RULE-SET,google,${google}`);
             const metaIdx = parsed.rules.indexOf(`RULE-SET,meta,${meta}`);
             const xIdx = parsed.rules.indexOf(`RULE-SET,x,${xCorp}`);
+            const openaiIdx = parsed.rules.indexOf(`RULE-SET,openai,${openai}`);
+            const anthropicIdx = parsed.rules.indexOf(`RULE-SET,anthropic,${anthropic}`);
             const aiIdx = parsed.rules.indexOf(`RULE-SET,category-ai-!cn,${ai}`);
             const socialIdx = parsed.rules.indexOf(`RULE-SET,tiktok,${social}`);
             const nonChinaIdx = parsed.rules.indexOf(`RULE-SET,geolocation-!cn,${nonChina}`);
@@ -257,7 +274,9 @@ describe('rule selection and translations', () => {
             expect(googleIdx).toBeGreaterThan(ytIdx);
             expect(metaIdx).toBeGreaterThan(googleIdx);
             expect(xIdx).toBeGreaterThan(metaIdx);
-            expect(aiIdx).toBeGreaterThan(xIdx);
+            expect(openaiIdx).toBeGreaterThan(xIdx);
+            expect(anthropicIdx).toBeGreaterThan(openaiIdx);
+            expect(aiIdx).toBeGreaterThan(anthropicIdx);
             expect(socialIdx).toBeGreaterThan(aiIdx);
             expect(nonChinaIdx).toBeGreaterThan(socialIdx);
 
@@ -290,6 +309,8 @@ describe('rule selection and translations', () => {
         const googlePos = findRuleIndex('google', google);
         const metaPos = findRuleIndex('meta', meta);
         const xPos = findRuleIndex('x', xCorp);
+        const openaiPos = findRuleIndex('openai', openai);
+        const anthropicPos = findRuleIndex('anthropic', anthropic);
         const aiPos = findRuleIndex('category-ai-!cn', ai);
         const socialPos = findRuleIndex('tiktok', social);
         const nonChinaPos = findRuleIndex('geolocation-!cn', nonChina);
@@ -298,7 +319,9 @@ describe('rule selection and translations', () => {
         expect(googlePos).toBeGreaterThan(ytPos);
         expect(metaPos).toBeGreaterThan(googlePos);
         expect(xPos).toBeGreaterThan(metaPos);
-        expect(aiPos).toBeGreaterThan(xPos);
+        expect(openaiPos).toBeGreaterThan(xPos);
+        expect(anthropicPos).toBeGreaterThan(openaiPos);
+        expect(aiPos).toBeGreaterThan(anthropicPos);
         expect(socialPos).toBeGreaterThan(aiPos);
         expect(nonChinaPos).toBeGreaterThan(socialPos);
 

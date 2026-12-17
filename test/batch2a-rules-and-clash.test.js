@@ -346,6 +346,8 @@ describe('rule generation', () => {
         const byName = Object.fromEntries(UNIFIED_RULES.map(rule => [rule.name, rule]));
         expect(byName.Meta.site_rules).toEqual(['meta']);
         expect(byName['X Corp'].site_rules).toEqual(['x']);
+        expect(byName.OpenAI.site_rules).toEqual(['openai']);
+        expect(byName.Anthropic.site_rules).toEqual(['anthropic']);
         expect(byName['Social Media'].site_rules).toEqual(['tiktok', 'linkedin']);
     });
 
@@ -377,7 +379,7 @@ describe('rule generation', () => {
         const index = name => names.indexOf(name);
         expect(names).not.toContain('Private');
         expect(index('Google')).toBeLessThan(index('Education'));
-        expect(names.slice(index('AI Services'), index('Location:CN') + 1)).toEqual(['AI Services', 'Education', 'Location:CN']);
+        expect(names.slice(index('X Corp'), index('Location:CN') + 1)).toEqual(['X Corp', 'OpenAI', 'Anthropic', 'AI Services', 'Education', 'Location:CN']);
         expect(names.slice(index('Github'), index('Microsoft') + 1)).toEqual(['Github', 'Cloud Services', 'Microsoft']);
         expect(index('Cloud Services')).toBeLessThan(index('Streaming'));
         expect(UNIFIED_RULES.find(rule => rule.name === 'Telegram')).toMatchObject({ site_rules: ['telegram'], ip_rules: ['telegram'] });
