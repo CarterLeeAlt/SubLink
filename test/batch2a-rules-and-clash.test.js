@@ -513,7 +513,7 @@ describe('rule generation', () => {
         const metaLabel = t('outboundNames.Meta');
         const xCorpLabel = t('outboundNames.X Corp');
         expect(metaLabel).toBe('Ⓜ️ Meta Services');
-        expect(xCorpLabel).toBe('𝕏 X Corp.');
+        expect(xCorpLabel).toBe('🐦 X Services');
 
         const clash = await convert(app, 'clash', { selectedRules: 'minimal', customRules });
         expect(clash.status).toBe(200);

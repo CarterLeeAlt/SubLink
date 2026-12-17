@@ -61,6 +61,9 @@ describe('rule selection and translations', () => {
             expect(messages.outboundNames).toHaveProperty(rule.name);
             expect(translate(`outboundNames.${rule.name}`)).toBe(messages.outboundNames[rule.name]);
         }
+        for (const label of Object.values(messages.outboundNames)) {
+            expect(label).not.toMatch(/^(?:𝕏|✴️|🏠|👆)\s/);
+        }
         expect(messages.enableClashUITip).toMatch(/Clash/);
         expect(messages.enableClashUITip).toMatch(/SingBox/);
         expect(messages.enableClashUITip).toMatch(/Dashboard/);
@@ -195,9 +198,13 @@ describe('rule selection and translations', () => {
         const openai = t('outboundNames.OpenAI');
         const anthropic = t('outboundNames.Anthropic');
         expect(meta).toBe('Ⓜ️ Meta Services');
-        expect(xCorp).toBe('𝕏 X Corp.');
+        expect(xCorp).toBe('🐦 X Services');
         expect(openai).toBe('💬 OpenAI');
-        expect(anthropic).toBe('✴️ Anthropic');
+        expect(anthropic).toBe('🔆 Anthropic');
+        expect(youtube).toBe('▶️ YouTube');
+        expect(t('outboundNames.Github')).toBe('🐙 GitHub');
+        expect(t('outboundNames.Location:CN')).toBe('🏡 China Services');
+        expect(t('outboundNames.Manual Switch')).toBe('👉 Manual Switch');
         const ai = t('outboundNames.AI Services');
         const social = t('outboundNames.Social Media');
         const nonChina = t('outboundNames.Non-China');

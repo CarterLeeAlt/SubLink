@@ -50,7 +50,7 @@ describe('Issue #334: rule-provider key collision fix', () => {
     // IP rules use -ip suffixed key
     expect(config.rules).toContainEqual(expect.stringMatching(/^RULE-SET,google-ip,.*谷歌.*no-resolve/));
     // Non-China should still work
-    expect(config.rules).toContainEqual(expect.stringMatching(/^RULE-SET,geolocation-!cn,.*非中国/));
+    expect(config.rules).toContainEqual(expect.stringMatching(/^RULE-SET,geolocation-!cn,.*海外服务/));
   });
 
   it('every IP rule set carries no-resolve so unmatched domains stay unresolved', async () => {

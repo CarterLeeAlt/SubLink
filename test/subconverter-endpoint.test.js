@@ -126,12 +126,14 @@ describe('GET /subconverter', () => {
         expect(lines).toContain('ruleset=🤖 AI 服务,[]GEOSITE,category-ai-!cn');
         expect(lines).toContain('ruleset=🔎 谷歌服务,[]GEOSITE,google');
         expect(lines).toContain('ruleset=Ⓜ️ Meta 服务,[]GEOSITE,meta');
-        expect(lines).toContain('ruleset=𝕏 X 生态,[]GEOSITE,x');
-        expect(lines).toContain('ruleset=▶️ 油管视频,[]GEOSITE,youtube');
+        expect(lines).toContain('ruleset=🐦 X 服务,[]GEOSITE,x');
+        expect(lines).toContain('ruleset=💬 OpenAI,[]GEOSITE,openai');
+        expect(lines).toContain('ruleset=🔆 Anthropic,[]GEOSITE,anthropic');
+        expect(lines).toContain('ruleset=▶️ YouTube,[]GEOSITE,youtube');
         expect(lines).toContain('ruleset=🎞️ 流媒体,[]GEOSITE,netflix');
         expect(lines).toContain('ruleset=🎮 游戏平台,[]GEOSITE,steam');
-        expect(lines).toContain('ruleset=✈️ 电报消息,[]GEOSITE,telegram');
-        expect(lines).toContain('ruleset=✈️ 电报消息,[]GEOIP,telegram,no-resolve');
+        expect(lines).toContain('ruleset=✈️ Telegram,[]GEOSITE,telegram');
+        expect(lines).toContain('ruleset=✈️ Telegram,[]GEOIP,telegram,no-resolve');
         expect(lines.some(line => line.endsWith(',[]GEOSITE,bilibili'))).toBe(false);
     });
 
@@ -211,7 +213,7 @@ describe('GET /subconverter', () => {
 
         expect(text.split('\n')).toEqual(expect.arrayContaining([
             'ruleset=DIRECT,[]GEOSITE,private', 'ruleset=DIRECT,[]GEOIP,private,no-resolve',
-            'custom_proxy_group=🏠 国内服务`select`[]DIRECT`[]🚀 节点选择'
+            'custom_proxy_group=🏡 国内服务`select`[]DIRECT`[]🚀 节点选择'
         ]));
         expect(text).not.toMatch(/^custom_proxy_group=.*(?:私有网络|Private)/m);
     });
