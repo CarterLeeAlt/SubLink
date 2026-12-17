@@ -517,10 +517,6 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         });
     }
 
-    getCustomRuleGroupNames() {
-        return super.getCustomRuleGroupNames().map(name => this.t(`outboundNames.${name}`));
-    }
-
     addCustomRuleGroups(proxyList) {
         for (const name of this.getCustomRuleGroupNames()) {
             if (this.hasProxyGroup(name)) continue;

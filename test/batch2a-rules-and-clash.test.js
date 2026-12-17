@@ -192,14 +192,52 @@ describe('Clash proxy groups', () => {
 });
 
 describe('rule generation', () => {
-    it('omits the built-in ad blocking rule from definitions, presets, and translations', () => {
-        expect(UNIFIED_RULES.map(rule => rule.name)).not.toContain('Ad Block');
-        expect(Object.values(PREDEFINED_RULE_SETS).flat()).not.toContain('Ad Block');
-        expect(generateRules('comprehensive').flatMap(rule => rule.site_rules)).not.toContain('category-ads-all');
+    it('omits the built-in ad blocking and Bilibili rules from definitions, presets, and translations', () => {
+        for (const removed of ['Ad Block', 'Bilibili']) {
+            expect(UNIFIED_RULES.map(rule => rule.name)).not.toContain(removed);
+            expect(Object.values(PREDEFINED_RULE_SETS).flat()).not.toContain(removed);
+        }
+        const comprehensiveSites = generateRules('comprehensive').flatMap(rule => rule.site_rules);
+        expect(comprehensiveSites).not.toContain('category-ads-all');
+        expect(comprehensiveSites).not.toContain('bilibili');
         for (const language of ['zh-CN', 'en-US', 'fa', 'ru']) {
             expect(translations[language].outboundNames).not.toHaveProperty('Ad Block');
+            expect(translations[language].outboundNames).not.toHaveProperty('Bilibili');
             expect(translations[language].defaultRules).toHaveLength(3);
         }
+    });
+
+    it('keeps built-in rule matchers unique across groups and avoids dotted rule keys', () => {
+        const names = UNIFIED_RULES.map(rule => rule.name);
+        expect(new Set(names).size).toBe(names.length);
+        for (const name of names) {
+            expect(name).not.toContain('.');
+        }
+
+        const assertUniqueAcrossGroups = (field) => {
+            const seen = new Map();
+            for (const rule of UNIFIED_RULES) {
+                for (const value of rule[field] ?? []) {
+                    const key = value.toLowerCase();
+                    expect(seen.has(key), `duplicate ${field} "${value}" in "${rule.name}" and "${seen.get(key)}"`).toBe(false);
+                    seen.set(key, rule.name);
+                }
+            }
+        };
+
+        for (const field of ['site_rules', 'ip_rules', 'domain', 'domain_suffix', 'domain_keyword', 'ip_cidr']) {
+            assertUniqueAcrossGroups(field);
+        }
+
+        const siteTags = new Set(UNIFIED_RULES.flatMap(rule => rule.site_rules ?? []));
+        for (const ipRule of UNIFIED_RULES.flatMap(rule => rule.ip_rules ?? [])) {
+            expect(siteTags.has(`${ipRule}-ip`)).toBe(false);
+        }
+
+        const byName = Object.fromEntries(UNIFIED_RULES.map(rule => [rule.name, rule]));
+        expect(byName.Meta.site_rules).toEqual(['meta']);
+        expect(byName['X Corp'].site_rules).toEqual(['x']);
+        expect(byName['Social Media'].site_rules).toEqual(['tiktok', 'linkedin']);
     });
 
     it('keeps upstream rule IDs with ! or @ and drops invalid path characters', () => {
@@ -279,6 +317,48 @@ describe('rule generation', () => {
         ]);
         expect(singboxConfig.outbounds.map(outbound => outbound.tag)).not.toContain('REJECT');
         expect(singboxConfig.outbounds).toContainEqual(expect.objectContaining({ tag: 'work.example', type: 'selector' }));
+    });
+
+    it('keeps built-in custom rule names translated consistently across groups and routes in all three clients', async () => {
+        const app = createApp();
+        const customRules = JSON.stringify([
+            { name: 'Meta', domain_suffix: 'custom-meta.example' },
+            { name: 'X Corp', domain_suffix: 'custom-x.example' }
+        ]);
+        const metaLabel = t('outboundNames.Meta');
+        const xCorpLabel = t('outboundNames.X Corp');
+        expect(metaLabel).toBe('Ⓜ️ Meta Services');
+        expect(xCorpLabel).toBe('𝕏 X Corp.');
+
+        const clash = await convert(app, 'clash', { selectedRules: 'minimal', customRules });
+        expect(clash.status).toBe(200);
+        const clashConfig = yaml.load(await clash.text());
+        expect(findGroup(clashConfig, metaLabel)).toBeDefined();
+        expect(findGroup(clashConfig, xCorpLabel)).toBeDefined();
+        expect(clashConfig.rules.slice(0, 2)).toEqual([
+            `DOMAIN-SUFFIX,custom-meta.example,${metaLabel}`,
+            `DOMAIN-SUFFIX,custom-x.example,${xCorpLabel}`
+        ]);
+
+        const surge = await convert(app, 'surge', { selectedRules: 'minimal', customRules });
+        expect(surge.status).toBe(200);
+        const [groups, rules] = (await surge.text()).split('\n[Proxy Group]\n')[1].split('\n[Rule]\n');
+        expect(groups).toContain(`${metaLabel} = select,`);
+        expect(groups).toContain(`${xCorpLabel} = select,`);
+        expect(rules.split('\n').slice(0, 2)).toEqual([
+            `DOMAIN-SUFFIX,custom-meta.example,${metaLabel}`,
+            `DOMAIN-SUFFIX,custom-x.example,${xCorpLabel}`
+        ]);
+
+        const singbox = await convert(app, 'singbox', { selectedRules: 'minimal', customRules });
+        expect(singbox.status).toBe(200);
+        const singboxConfig = await singbox.json();
+        expect(singboxConfig.outbounds).toContainEqual(expect.objectContaining({ tag: metaLabel, type: 'selector' }));
+        expect(singboxConfig.outbounds).toContainEqual(expect.objectContaining({ tag: xCorpLabel, type: 'selector' }));
+        expect(singboxConfig.route.rules.slice(4, 6)).toEqual([
+            { domain_suffix: ['custom-meta.example'], outbound: metaLabel },
+            { domain_suffix: ['custom-x.example'], outbound: xCorpLabel }
+        ]);
     });
 
     it('emits protocol-only sing-box rules and lets custom CIDRs override built-in GeoIP', async () => {

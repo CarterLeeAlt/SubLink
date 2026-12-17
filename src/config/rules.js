@@ -26,16 +26,6 @@ export const SYSTEM_REJECT_DOMAINS = {
 
 export const UNIFIED_RULES = [
 	{
-		name: 'AI Services',
-		site_rules: ['category-ai-!cn',],
-		ip_rules: []
-	},
-	{
-		name: 'Bilibili',
-		site_rules: ['bilibili'],
-		ip_rules: []
-	},
-	{
 		name: 'Youtube',
 		site_rules: ['youtube'],
 		ip_rules: []
@@ -44,6 +34,36 @@ export const UNIFIED_RULES = [
 		name: 'Google',
 		site_rules: ['google'],
 		ip_rules: ['google']
+	},
+	{
+		name: 'Meta',
+		site_rules: ['meta'],
+		// Muse artifact/VM hosts not yet covered by upstream geosite:meta.
+		domain_suffix: [
+			'ecto1usercontent.com',
+			'willow606.com',
+			'meta-agents-apps.workers.dev'
+		],
+		ip_rules: []
+	},
+	{
+		name: 'X Corp',
+		site_rules: ['x'],
+		// Grok asset/sandbox hosts and the x.ai -> spacexsi.com redirect targets
+		// are not yet covered by upstream geosite:x.
+		domain_suffix: [
+			'grokusercontent.com',
+			'grok-sandbox.com',
+			'groktpcontent.com',
+			'grok.me',
+			'spacexsi.com'
+		],
+		ip_rules: []
+	},
+	{
+		name: 'AI Services',
+		site_rules: ['category-ai-!cn'],
+		ip_rules: []
 	},
 	{
 		name: 'Private',
@@ -77,7 +97,7 @@ export const UNIFIED_RULES = [
 	},
 	{
 		name: 'Social Media',
-		site_rules: ['facebook', 'instagram', 'twitter', 'tiktok', 'linkedin'],
+		site_rules: ['tiktok', 'linkedin'],
 		ip_rules: []
 	},
 	{
@@ -132,7 +152,7 @@ export const DIRECT_DEFAULT_RULES = new Set(['Private', 'Location:CN']);
 
 export const PREDEFINED_RULE_SETS = {
 	minimal: ['Location:CN', 'Private', 'Non-China'],
-	balanced: ['Location:CN', 'Private', 'Non-China', 'Github', 'Google', 'Youtube', 'AI Services', 'Telegram', 'Microsoft', 'Apple', 'Social Media', 'Streaming', 'Financial'],
+	balanced: ['Location:CN', 'Private', 'Non-China', 'Github', 'Google', 'Youtube', 'Meta', 'X Corp', 'AI Services', 'Telegram', 'Microsoft', 'Apple', 'Social Media', 'Streaming', 'Financial'],
 	comprehensive: UNIFIED_RULES.map(rule => rule.name)
 };
 

@@ -396,7 +396,7 @@ Good = select, Keep`;
 
     it.each(clients)('%s excludes country members that dial through a custom or preset rule group', async client => {
         const nodeSelect = translator('outboundNames.Node Select');
-        const streaming = client === 'clash' ? translator('outboundNames.Streaming') : 'Streaming';
+        const streaming = translator('outboundNames.Streaming');
         const nonChina = translator('outboundNames.Non-China');
         const japan = '🇯🇵 Japan';
         const input = JSON.stringify({ outbounds: [
@@ -420,7 +420,7 @@ Good = select, Keep`;
     });
 
     it.each(clients)('%s omits cyclic proxies from rule groups even without country grouping', async client => {
-        const streaming = client === 'clash' ? translator('outboundNames.Streaming') : 'Streaming';
+        const streaming = translator('outboundNames.Streaming');
         const nonChina = translator('outboundNames.Non-China');
         const input = JSON.stringify({ outbounds: [
             singboxSS('Exit', 'exit.example', streaming),

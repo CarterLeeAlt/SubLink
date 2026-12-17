@@ -56,13 +56,16 @@ describe('GET /subconverter', () => {
         const text = await res.text();
 
         // comprehensive includes all rules
-        expect(text).toContain('GEOSITE,category-ai-!cn');
-        expect(text).toContain('GEOSITE,google');
-        expect(text).toContain('GEOSITE,bilibili');
-        expect(text).toContain('GEOSITE,youtube');
-        expect(text).toContain('GEOSITE,netflix');
-        expect(text).toContain('GEOSITE,steam');
-        expect(text).toContain('GEOIP,telegram');
+        const lines = text.split(/\r?\n/);
+        expect(lines).toContain('ruleset=🤖 AI 服务,[]GEOSITE,category-ai-!cn');
+        expect(lines).toContain('ruleset=🔎 谷歌服务,[]GEOSITE,google');
+        expect(lines).toContain('ruleset=Ⓜ️ Meta 服务,[]GEOSITE,meta');
+        expect(lines).toContain('ruleset=𝕏 X 生态,[]GEOSITE,x');
+        expect(lines).toContain('ruleset=▶️ 油管视频,[]GEOSITE,youtube');
+        expect(lines).toContain('ruleset=🎞️ 流媒体,[]GEOSITE,netflix');
+        expect(lines).toContain('ruleset=🎮 游戏平台,[]GEOSITE,steam');
+        expect(lines).toContain('ruleset=✈️ 电报消息,[]GEOIP,telegram');
+        expect(lines.some(line => line.endsWith(',[]GEOSITE,bilibili'))).toBe(false);
     });
 
     it('accepts JSON array for selectedRules', async () => {
@@ -76,8 +79,10 @@ describe('GET /subconverter', () => {
         expect(text).toContain('GEOIP,telegram');
 
         // Should NOT contain rules not selected
-        expect(text).not.toContain('GEOSITE,youtube');
-        expect(text).not.toContain('GEOSITE,bilibili');
+        const lines = text.split(/\r?\n/);
+        expect(lines.some(line => line.endsWith(',[]GEOSITE,youtube'))).toBe(false);
+        expect(lines.some(line => line.endsWith(',[]GEOSITE,meta'))).toBe(false);
+        expect(lines.some(line => line.endsWith(',[]GEOSITE,x'))).toBe(false);
     });
 
     it('accepts customRules and emits SRC-IP-CIDR rules', async () => {

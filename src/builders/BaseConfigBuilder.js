@@ -336,7 +336,8 @@ export class BaseConfigBuilder {
     getCustomRuleGroupNames() {
         return (Array.isArray(this.customRules) ? this.customRules : [])
             .map(rule => rule?.name)
-            .filter(name => typeof name === 'string' && name.trim() && !['DIRECT', 'REJECT'].includes(name));
+            .filter(name => typeof name === 'string' && name.trim() && !['DIRECT', 'REJECT'].includes(name))
+            .map(name => this.t(`outboundNames.${name}`));
     }
 
     getRuleGroupNames() {

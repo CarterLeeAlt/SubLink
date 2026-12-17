@@ -7,7 +7,7 @@ import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
 import { Form } from '../src/components/Form.jsx';
 import { customRulesData } from '../src/components/customRulesLogic.js';
 import { formLogicFn } from '../src/components/formLogic.js';
-import { PREDEFINED_RULE_SETS } from '../src/config/rules.js';
+import { PREDEFINED_RULE_SETS, UNIFIED_RULES } from '../src/config/rules.js';
 import { createTranslator, translations } from '../src/i18n/index.js';
 import { parseSurgeConfigInput } from '../src/utils/surgeConfigParser.js';
 
@@ -56,6 +56,11 @@ describe('rule selection and translations', () => {
         const messages = translations[lang];
         expect(Object.keys(messages).sort()).toEqual(keys);
         expect(Object.keys(messages.outboundNames).sort()).toEqual(outbounds);
+        const translate = createTranslator(lang);
+        for (const rule of UNIFIED_RULES) {
+            expect(messages.outboundNames).toHaveProperty(rule.name);
+            expect(translate(`outboundNames.${rule.name}`)).toBe(messages.outboundNames[rule.name]);
+        }
         expect(messages.enableClashUITip).toMatch(/Clash/);
         expect(messages.enableClashUITip).toMatch(/SingBox/);
         expect(messages.enableClashUITip).toMatch(/Dashboard/);
@@ -150,6 +155,141 @@ describe('rule selection and translations', () => {
             const pos = text.indexOf(expectedLine(domain));
             expect(pos).toBeGreaterThan(-1);
             expect(pos).toBeLessThan(nonChinaPos);
+        }
+    });
+
+    it.each(['clash', 'singbox', 'surge', 'subconverter'])('orders Youtube, Google, Meta, and X Corp ahead of AI Services and deduplicates Social Media in /%s', async (route) => {
+        const app = createApp();
+        const params = new URLSearchParams({ config: node, selectedRules: 'balanced', lang: 'en-US' });
+        const response = await app.request(`/${route}?${params}`);
+        expect(response.status).toBe(200);
+        const text = await response.text();
+
+        const youtube = t('outboundNames.Youtube');
+        const google = t('outboundNames.Google');
+        const meta = t('outboundNames.Meta');
+        const xCorp = t('outboundNames.X Corp');
+        expect(meta).toBe('Ⓜ️ Meta Services');
+        expect(xCorp).toBe('𝕏 X Corp.');
+        const ai = t('outboundNames.AI Services');
+        const social = t('outboundNames.Social Media');
+        const nonChina = t('outboundNames.Non-China');
+        const metaDomains = ['ecto1usercontent.com', 'willow606.com', 'meta-agents-apps.workers.dev'];
+        const xCorpDomains = ['grokusercontent.com', 'grok-sandbox.com', 'groktpcontent.com', 'grok.me', 'spacexsi.com'];
+
+        if (route === 'singbox') {
+            const { route: routing } = JSON.parse(text);
+            const ruleSetTags = routing.rule_set.map(item => item.tag);
+            expect(ruleSetTags).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'category-ai-!cn', 'tiktok', 'linkedin']));
+            for (const removed of ['facebook', 'instagram', 'twitter']) {
+                expect(ruleSetTags).not.toContain(removed);
+            }
+
+            const ruleSetIndex = (tag, outbound) => routing.rules.findIndex(
+                rule => Array.isArray(rule.rule_set) && rule.rule_set.includes(tag) && rule.outbound === outbound
+            );
+            const ytIdx = ruleSetIndex('youtube', youtube);
+            const googleIdx = ruleSetIndex('google', google);
+            const metaIdx = ruleSetIndex('meta', meta);
+            const xIdx = ruleSetIndex('x', xCorp);
+            const aiIdx = ruleSetIndex('category-ai-!cn', ai);
+            const socialIdx = ruleSetIndex('tiktok', social);
+            const nonChinaIdx = ruleSetIndex('geolocation-!cn', nonChina);
+
+            expect(ytIdx).toBeGreaterThan(-1);
+            expect(googleIdx).toBeGreaterThan(ytIdx);
+            expect(metaIdx).toBeGreaterThan(googleIdx);
+            expect(xIdx).toBeGreaterThan(metaIdx);
+            expect(aiIdx).toBeGreaterThan(xIdx);
+            expect(socialIdx).toBeGreaterThan(aiIdx);
+            expect(nonChinaIdx).toBeGreaterThan(socialIdx);
+
+            const metaInlineIdx = routing.rules.findIndex(
+                rule => rule.outbound === meta && Array.isArray(rule.domain_suffix) && metaDomains.every(d => rule.domain_suffix.includes(d))
+            );
+            const xInlineIdx = routing.rules.findIndex(
+                rule => rule.outbound === xCorp && Array.isArray(rule.domain_suffix) && xCorpDomains.every(d => rule.domain_suffix.includes(d))
+            );
+            expect(metaInlineIdx).toBeGreaterThan(-1);
+            expect(metaInlineIdx).toBeLessThan(aiIdx);
+            expect(xInlineIdx).toBeGreaterThan(-1);
+            expect(xInlineIdx).toBeLessThan(aiIdx);
+            return;
+        }
+
+        if (route === 'clash') {
+            const parsed = yaml.load(text);
+            expect(Object.keys(parsed['rule-providers'])).toEqual(expect.arrayContaining(['youtube', 'google', 'meta', 'x', 'category-ai-!cn', 'tiktok', 'linkedin']));
+            for (const removed of ['facebook', 'instagram', 'twitter']) {
+                expect(parsed['rule-providers']).not.toHaveProperty(removed);
+            }
+
+            const ytIdx = parsed.rules.indexOf(`RULE-SET,youtube,${youtube}`);
+            const googleIdx = parsed.rules.indexOf(`RULE-SET,google,${google}`);
+            const metaIdx = parsed.rules.indexOf(`RULE-SET,meta,${meta}`);
+            const xIdx = parsed.rules.indexOf(`RULE-SET,x,${xCorp}`);
+            const aiIdx = parsed.rules.indexOf(`RULE-SET,category-ai-!cn,${ai}`);
+            const socialIdx = parsed.rules.indexOf(`RULE-SET,tiktok,${social}`);
+            const nonChinaIdx = parsed.rules.indexOf(`RULE-SET,geolocation-!cn,${nonChina}`);
+
+            expect(ytIdx).toBeGreaterThan(-1);
+            expect(googleIdx).toBeGreaterThan(ytIdx);
+            expect(metaIdx).toBeGreaterThan(googleIdx);
+            expect(xIdx).toBeGreaterThan(metaIdx);
+            expect(aiIdx).toBeGreaterThan(xIdx);
+            expect(socialIdx).toBeGreaterThan(aiIdx);
+            expect(nonChinaIdx).toBeGreaterThan(socialIdx);
+
+            for (const domain of metaDomains) {
+                const idx = parsed.rules.indexOf(`DOMAIN-SUFFIX,${domain},${meta}`);
+                expect(idx).toBeGreaterThan(-1);
+                expect(idx).toBeLessThan(aiIdx);
+            }
+            for (const domain of xCorpDomains) {
+                const idx = parsed.rules.indexOf(`DOMAIN-SUFFIX,${domain},${xCorp}`);
+                expect(idx).toBeGreaterThan(-1);
+                expect(idx).toBeLessThan(aiIdx);
+            }
+            return;
+        }
+
+        const lines = text.split(/\r?\n/);
+        const findRuleIndex = route === 'surge'
+            ? (site, group) => lines.findIndex(line => line.startsWith('RULE-SET,') && line.endsWith(`/geosite/${site}.conf,${group}`))
+            : (site, group) => lines.indexOf(`ruleset=${group},[]GEOSITE,${site}`);
+        const findSuffixIndex = route === 'surge'
+            ? (domain, group) => lines.indexOf(`DOMAIN-SUFFIX,${domain},${group}`)
+            : (domain, group) => lines.indexOf(`ruleset=${group},[]DOMAIN-SUFFIX,${domain}`);
+
+        for (const removed of ['facebook', 'instagram', 'twitter']) {
+            expect(findRuleIndex(removed, social)).toBe(-1);
+        }
+
+        const ytPos = findRuleIndex('youtube', youtube);
+        const googlePos = findRuleIndex('google', google);
+        const metaPos = findRuleIndex('meta', meta);
+        const xPos = findRuleIndex('x', xCorp);
+        const aiPos = findRuleIndex('category-ai-!cn', ai);
+        const socialPos = findRuleIndex('tiktok', social);
+        const nonChinaPos = findRuleIndex('geolocation-!cn', nonChina);
+
+        expect(ytPos).toBeGreaterThan(-1);
+        expect(googlePos).toBeGreaterThan(ytPos);
+        expect(metaPos).toBeGreaterThan(googlePos);
+        expect(xPos).toBeGreaterThan(metaPos);
+        expect(aiPos).toBeGreaterThan(xPos);
+        expect(socialPos).toBeGreaterThan(aiPos);
+        expect(nonChinaPos).toBeGreaterThan(socialPos);
+
+        for (const domain of metaDomains) {
+            const pos = findSuffixIndex(domain, meta);
+            expect(pos).toBeGreaterThan(-1);
+            expect(pos).toBeLessThan(aiPos);
+        }
+        for (const domain of xCorpDomains) {
+            const pos = findSuffixIndex(domain, xCorp);
+            expect(pos).toBeGreaterThan(-1);
+            expect(pos).toBeLessThan(aiPos);
         }
     });
 });
