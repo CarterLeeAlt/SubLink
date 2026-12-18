@@ -123,7 +123,7 @@ describe('GET /subconverter', () => {
 
         // comprehensive includes all rules
         const lines = text.split(/\r?\n/);
-        expect(lines).toContain('ruleset=🤖 AI 服务,[]GEOSITE,category-ai-!cn');
+        expect(lines).toContain('ruleset=🤖 其他 AI,[]GEOSITE,category-ai-!cn');
         expect(lines).toContain('ruleset=🔎 谷歌服务,[]GEOSITE,google');
         expect(lines).toContain('ruleset=Ⓜ️ Meta 服务,[]GEOSITE,meta');
         expect(lines).toContain('ruleset=🐦 X 服务,[]GEOSITE,x');
