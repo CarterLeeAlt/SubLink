@@ -80,7 +80,7 @@ Vitest + `@cloudflare/vitest-pool-workers`，配置 `vitest.config.js` 指向 `w
 - `.jsx` 文件用 Hono JSX runtime，**不是 React**
 - Base64 输入用 `tryDecodeSubscriptionLines()` 处理（同时支持原文和 Base64）
 - 错误用 `ServiceError` 子类（`InvalidPayloadError`、`MissingDependencyError`），返回干净响应
-- i18n：zh-CN / en-US / fa-IR，文件在 `src/i18n/`
+- i18n：zh-CN / en-US，文件在 `src/i18n/`
 
 ## 本地工作流
 

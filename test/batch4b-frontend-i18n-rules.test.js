@@ -8,7 +8,7 @@ import { Form } from '../src/components/Form.jsx';
 import { customRulesData } from '../src/components/customRulesLogic.js';
 import { formLogicFn } from '../src/components/formLogic.js';
 import { PREDEFINED_RULE_SETS, UNIFIED_RULES } from '../src/config/rules.js';
-import { createTranslator, translations } from '../src/i18n/index.js';
+import { createTranslator, resolveLanguage, translations } from '../src/i18n/index.js';
 import { parseSurgeConfigInput } from '../src/utils/surgeConfigParser.js';
 
 const origin = 'https://sublink.example';
@@ -50,7 +50,16 @@ afterEach(() => {
 });
 
 describe('rule selection and translations', () => {
-    it.each(['zh-CN', 'en-US', 'fa', 'ru'])('provides all translations in %s', (lang) => {
+    it('limits translations to zh-CN and en-US and falls back removed locales to zh-CN', () => {
+        expect(Object.keys(translations).sort()).toEqual(['en-US', 'zh-CN']);
+        expect(resolveLanguage('en')).toBe('en-US');
+        expect(resolveLanguage('en-GB')).toBe('en-US');
+        expect(resolveLanguage('zh-CN')).toBe('zh-CN');
+        expect(resolveLanguage('fa')).toBe('zh-CN');
+        expect(resolveLanguage('ru')).toBe('zh-CN');
+    });
+
+    it.each(['zh-CN', 'en-US'])('provides all translations in %s', (lang) => {
         const keys = Object.keys(translations['zh-CN']).sort();
         const outbounds = Object.keys(translations['zh-CN'].outboundNames).sort();
         const messages = translations[lang];
@@ -198,7 +207,7 @@ describe('rule selection and translations', () => {
         const openai = t('outboundNames.OpenAI');
         const anthropic = t('outboundNames.Anthropic');
         expect(meta).toBe('Ⓜ️ Meta Services');
-        expect(xCorp).toBe('🐦 X Services');
+        expect(xCorp).toBe('🐦 X / Grok');
         expect(openai).toBe('💬 OpenAI');
         expect(anthropic).toBe('🔆 Anthropic');
         expect(youtube).toBe('▶️ YouTube');
@@ -547,7 +556,7 @@ describe('form state', () => {
         expect(JSON.parse(new URL(form.generatedLinks.clash).searchParams.get('customRules'))).toEqual(customRules);
     });
 
-    it.each([undefined, 'fa', 'ru'])('pins language %s for protocol links and Subconverter', async (lang) => {
+    it.each([undefined, 'zh-CN', 'en-US'])('pins language %s for protocol links and Subconverter', async (lang) => {
         const { form } = setupForm({ lang });
         form.input = node;
         await form.submitForm();

@@ -49,7 +49,7 @@ Sing-Box • Clash • Xray/V2Ray • Surge
 - Generate fixed/random short links (KV-based)
 - Light/Dark theme toggle
 - Flexible API for script automation
-- Multi-language support (Chinese, English, Persian, Russian)
+- Multi-language support (Chinese, English)
 - Web interface with predefined rule sets and customizable policy groups
 
 ## 🤝 Contributing

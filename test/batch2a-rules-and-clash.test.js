@@ -309,7 +309,7 @@ describe('rule generation', () => {
         const comprehensiveSites = generateRules('comprehensive').flatMap(rule => rule.site_rules);
         expect(comprehensiveSites).not.toContain('category-ads-all');
         expect(comprehensiveSites).not.toContain('bilibili');
-        for (const language of ['zh-CN', 'en-US', 'fa', 'ru']) {
+        for (const language of ['zh-CN', 'en-US']) {
             expect(translations[language].outboundNames).not.toHaveProperty('Ad Block');
             expect(translations[language].outboundNames).not.toHaveProperty('Bilibili');
             expect(translations[language].defaultRules).toHaveLength(3);
@@ -513,7 +513,7 @@ describe('rule generation', () => {
         const metaLabel = t('outboundNames.Meta');
         const xCorpLabel = t('outboundNames.X Corp');
         expect(metaLabel).toBe('Ⓜ️ Meta Services');
-        expect(xCorpLabel).toBe('🐦 X Services');
+        expect(xCorpLabel).toBe('🐦 X / Grok');
 
         const clash = await convert(app, 'clash', { selectedRules: 'minimal', customRules });
         expect(clash.status).toBe(200);
