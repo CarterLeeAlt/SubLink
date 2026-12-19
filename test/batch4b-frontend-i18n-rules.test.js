@@ -143,7 +143,7 @@ describe('rule selection and translations', () => {
         if (route === 'clash') expect(Object.keys(yaml.load(empty)['rule-providers'])).toEqual(['private', 'private-ip']);
     });
 
-    it.each(['clash', 'singbox', 'surge', 'subconverter'])('routes Plasma One and Binance fallback domains to Financial ahead of Non-China in /%s', async (route) => {
+    it.each(['clash', 'singbox', 'surge', 'subconverter'])('routes KAST, Plasma One, and Binance fallback domains to Financial ahead of Non-China in /%s', async (route) => {
         const app = createApp();
         const params = new URLSearchParams({ config: node, selectedRules: 'balanced', lang: 'en-US' });
         const response = await app.request(`/${route}?${params}`);
@@ -152,7 +152,7 @@ describe('rule selection and translations', () => {
         const financial = t('outboundNames.Financial');
         const nonChina = t('outboundNames.Non-China');
         const fallback = t('outboundNames.Fall Back');
-        const domains = ['plasma-one.tech', 'privy.io', 'binance.click'];
+        const domains = ['kastapi.com', 'plasma-one.tech', 'privy.io', 'binance.click'];
 
         if (route === 'singbox') {
             const { route: routing } = JSON.parse(text);

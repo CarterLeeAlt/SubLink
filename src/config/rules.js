@@ -129,6 +129,7 @@ export const UNIFIED_RULES = [
 			'bitget.cloud',
 			'kast.xyz',
 			'kastfinance.com',
+			'kastapi.com',
 			'plasma.org',
 			'plasma.to',
 			'plasma-one.tech',
