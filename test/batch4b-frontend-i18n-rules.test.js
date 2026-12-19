@@ -143,7 +143,7 @@ describe('rule selection and translations', () => {
         if (route === 'clash') expect(Object.keys(yaml.load(empty)['rule-providers'])).toEqual(['private', 'private-ip']);
     });
 
-    it.each(['clash', 'singbox', 'surge', 'subconverter'])('routes KAST, Plasma One, and Binance fallback domains to Financial ahead of Non-China in /%s', async (route) => {
+    it.each(['clash', 'singbox', 'surge', 'subconverter'])('routes financial service hosts and fallback domains ahead of Non-China in /%s', async (route) => {
         const app = createApp();
         const params = new URLSearchParams({ config: node, selectedRules: 'balanced', lang: 'en-US' });
         const response = await app.request(`/${route}?${params}`);
@@ -152,16 +152,23 @@ describe('rule selection and translations', () => {
         const financial = t('outboundNames.Financial');
         const nonChina = t('outboundNames.Non-China');
         const fallback = t('outboundNames.Fall Back');
-        const domains = ['kastapi.com', 'plasma-one.tech', 'privy.io', 'binance.click'];
+        const domainMatches = [
+            ['domain', 'DOMAIN', ['dquery.sintral.io', 'dquery.sintral.me', 'bopenapi.bgwapi.io', 'kastfinance.app.link']],
+            ['domain_suffix', 'DOMAIN-SUFFIX', ['bitget.site', 'bitkeep.com', 'bitkeep.top', 'bitkeep.vip', 'bwb.online',
+                'kastapi.com', 'kast.finance', 'kastcard.com', 'plasma-one.tech', 'privy.io', 'binance.click']]
+        ];
+        const expectedMatches = domainMatches.flatMap(([field, type, domains]) =>
+            domains.map(domain => ({ field, matcher: `${type},${domain}`, domain })));
 
         if (route === 'singbox') {
             const { route: routing } = JSON.parse(text);
-            const financialIdx = routing.rules.findIndex(
-                rule => rule.outbound === financial && Array.isArray(rule.domain_suffix) && domains.every(d => rule.domain_suffix.includes(d))
-            );
             const nonChinaIdx = routing.rules.findIndex(rule => rule.outbound === nonChina);
-            expect(financialIdx).toBeGreaterThan(-1);
-            expect(nonChinaIdx).toBeGreaterThan(financialIdx);
+            expect(nonChinaIdx).toBeGreaterThan(-1);
+            for (const { field, domain } of expectedMatches) {
+                const idx = routing.rules.findIndex(rule => rule.outbound === financial && rule[field]?.includes(domain));
+                expect(idx).toBeGreaterThan(-1);
+                expect(idx).toBeLessThan(nonChinaIdx);
+            }
             expect(routing.final).toBe(fallback);
             return;
         }
@@ -172,8 +179,8 @@ describe('rule selection and translations', () => {
             const matchIdx = parsed.rules.indexOf(`MATCH,${fallback}`);
             expect(nonChinaIdx).toBeGreaterThan(-1);
             expect(matchIdx).toBeGreaterThan(nonChinaIdx);
-            for (const domain of domains) {
-                const idx = parsed.rules.indexOf(`DOMAIN-SUFFIX,${domain},${financial}`);
+            for (const { matcher } of expectedMatches) {
+                const idx = parsed.rules.indexOf(`${matcher},${financial}`);
                 expect(idx).toBeGreaterThan(-1);
                 expect(idx).toBeLessThan(nonChinaIdx);
             }
@@ -181,13 +188,13 @@ describe('rule selection and translations', () => {
         }
 
         const expectedLine = route === 'surge'
-            ? (domain) => `DOMAIN-SUFFIX,${domain},${financial}`
-            : (domain) => `ruleset=${financial},[]DOMAIN-SUFFIX,${domain}`;
+            ? (matcher) => `${matcher},${financial}`
+            : (matcher) => `ruleset=${financial},[]${matcher}`;
         const nonChinaMarker = route === 'surge' ? `,${nonChina}` : `ruleset=${nonChina},`;
         const nonChinaPos = text.indexOf(nonChinaMarker);
         expect(nonChinaPos).toBeGreaterThan(-1);
-        for (const domain of domains) {
-            const pos = text.indexOf(expectedLine(domain));
+        for (const { matcher } of expectedMatches) {
+            const pos = text.indexOf(expectedLine(matcher));
             expect(pos).toBeGreaterThan(-1);
             expect(pos).toBeLessThan(nonChinaPos);
         }

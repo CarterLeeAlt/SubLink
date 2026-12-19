@@ -74,13 +74,20 @@ describe.each(versions)('sing-box $version DNS fallback (issue #432)', ({ versio
             { name: 'UserScope', domain_suffix: ['user.example'] }
         ]);
         const index = config.dns.rules.findIndex(rule => rule.server === 'dns_fakeip');
-        const [blocked, fakeIp] = config.dns.rules.slice(index + 1);
-        expect(config.dns.rules.slice(index + 1)).toHaveLength(2);
-        expect(fakeIp.domain_suffix).toEqual(expect.arrayContaining(['ecto1usercontent.com', 'grok-sandbox.com', 'binance.click']));
-        expect(fakeIp.domain_suffix).not.toContain('user.example');
-        expect(new Set(fakeIp.domain_suffix).size).toBe(fakeIp.domain_suffix.length);
-        expect(fakeIp).toEqual({ domain_suffix: fakeIp.domain_suffix, query_type: ['A'], server: 'dns_fakeip' });
-        expect(blocked).toEqual({ domain_suffix: fakeIp.domain_suffix, query_type: ['HTTPS', 'SVCB'], ...emptyResponse });
+        const inlineRules = config.dns.rules.slice(index + 1);
+        const exactDomains = inlineRules[1].domain;
+        const domainSuffixes = inlineRules[3].domain_suffix;
+        expect(exactDomains).toEqual(expect.arrayContaining(['dquery.sintral.io', 'kastfinance.app.link']));
+        expect(domainSuffixes).toEqual(expect.arrayContaining(['ecto1usercontent.com', 'grok-sandbox.com', 'binance.click', 'bitkeep.com']));
+        expect(domainSuffixes).not.toContain('user.example');
+        expect(new Set(exactDomains).size).toBe(exactDomains.length);
+        expect(new Set(domainSuffixes).size).toBe(domainSuffixes.length);
+        expect(inlineRules).toEqual([
+            { domain: exactDomains, query_type: ['HTTPS', 'SVCB'], ...emptyResponse },
+            { domain: exactDomains, query_type: ['A'], server: 'dns_fakeip' },
+            { domain_suffix: domainSuffixes, query_type: ['HTTPS', 'SVCB'], ...emptyResponse },
+            { domain_suffix: domainSuffixes, query_type: ['A'], server: 'dns_fakeip' }
+        ]);
     });
 
     it.each(['server', 'rule'])('leaves an override without a Fake-IP %s alone', async missing => {

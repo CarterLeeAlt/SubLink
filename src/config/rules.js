@@ -121,13 +121,35 @@ export const UNIFIED_RULES = [
 	{
 		name: 'Financial',
 		site_rules: ['paypal', 'visa', 'mastercard', 'stripe', 'wise', 'binance', 'bybit', 'kraken'],
-		// Crypto exchanges and stablecoin neobanks have no upstream geosite list,
-		// so they are inlined rather than waiting for a rule-set update.
+		// Match service-specific hosts exactly when the parent domain is shared or its scope is unknown.
+		domain: [
+			'dquery.sintral.io',
+			'dquery.sintral.me',
+			'img.bgstatic.com',
+			'static.bgbstatic.com',
+			'api-web.bitkeep.fun',
+			'bopenapi.bgwapi.io',
+			'cdn.jjdsn.site',
+			'bitgetwallet.onelink.me',
+			'kastfinance.app.link'
+		],
+		// Cover financial services and aliases missing from the upstream rule sets.
 		domain_suffix: [
 			'binance.click',
 			'bitget.com',
 			'bitget.cloud',
+			'bitget.site',
+			'bitgetapp.com',
+			'bitgetapps.com',
+			'bitkeep.com',
+			'bitkeep.top',
+			'bitkeep.vip',
+			'bgw.live',
+			'bwb.global',
+			'bwb.online',
 			'kast.xyz',
+			'kast.finance',
+			'kastcard.com',
 			'kastfinance.com',
 			'kastapi.com',
 			'plasma.org',
